@@ -27,7 +27,7 @@
 | --- | --- |
 | demo → ProviderAPI | 注册普通 Instance，开启心跳，并显式上报 MCP 启动契约。 |
 | ConsumerAPI → registry | 使用 `get_instances` 和 `get_one_instance` 发现同一实例，检查协议、版本和 metadata。 |
-| ConsumerAPI → service contract | 读取 lookup、document、summarize 三项能力，并处理 not-found 重试。 |
+| ConsumerAPI → service contract | 按 `name/type="mcp"` 读取 lookup、document、summarize 三项能力，并处理 not-found 重试。 |
 | MCP 客户端 → 实例端口 | 不建立 MCP tools/list 或工具调用；端口只用于注册和发现。 |
 | 验证器 → demo 输出 | 检查 instance type、能力集合、host 和进程存活状态。 |
 
@@ -49,8 +49,9 @@
 3. 通过同步 get_instances 读取 Discover 服务快照，检查注册的 ID 可见；
    同步 get_one_instance 选择单实例并返回普通 Instance。
 4. URL 由实例 host、port、endpoint path 生成，协议版本与 Server 版本分别存储。
-5. 示例组装并通过 ProviderAPI.report_service_contract 显式上报契约，ConsumerAPI.get_service_contract
-   读取契约，检查 lookup、document、summarize 三项能力。
+5. 示例组装并通过 ProviderAPI.report_service_contract 显式上报契约，契约 `name/type`
+   固定为 `mcp`；ConsumerAPI.get_service_contract 使用同一身份读取契约，检查
+   lookup、document、summarize 三项能力。
 6. 验证只注册一次、只上报一次契约，Tool/Resource/Prompt 初始状态均 enabled。
 7. 等待真实心跳调度并确认至少一次 heartbeat RPC。
 8. 示例退出时显式反注册，确认 fake 远端无实例；SDK context 停止任务并释放缓存。
@@ -102,7 +103,7 @@ TTL 1 秒。超时 30 秒。
 1. 注册普通 Instance，并上报启动契约，能力是 lookup、document、summarize。
 2. 等待约 1.1 秒后，`get_all_instances` 必须看到刚返回的 instance id。超时默认 10 秒。
 3. `get_one_instance` 选中的对象必须是健康、未隔离、权重大于 0，协议和版本与注册时一致，metadata 里的 MCP 服务名等于本次服务名。
-4. `get_service_contract` 读到契约。服务端暂时返回 not found 时，在超时内每 0.2 秒重试。契约没带回 feature 明细时，用本地上报的三个名称填充。
+4. `get_service_contract` 按 `name/type="mcp"` 读到契约。服务端暂时返回 not found 时，在超时内每 0.2 秒重试。契约没带回 feature 明细时，用本地上报的三个名称填充。
 5. 打印 JSON 后进程保持运行。验证器看到 JSON 且进程仍活着就结束检查，此时 `finally` 里的反注册还没执行。
 
 通过条件：`instance_type` 为 `Instance`，`features` 正好是 lookup、document、
