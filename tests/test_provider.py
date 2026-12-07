@@ -63,6 +63,8 @@ class FakeProviderStub:
     def __init__(self):
         self.calls = []
         self.register_code = ServerCode.ExecuteSuccess
+        self.register_error = None
+        self.register_error_version = None
         self.instance_id = "instance-id"
         self.deregister_code = ServerCode.ExecuteSuccess
         self.heartbeat_code = ServerCode.ExecuteSuccess
@@ -71,6 +73,7 @@ class FakeProviderStub:
         self.heartbeat_cancelled = threading.Event()
         self.block_heartbeat = False
         self.block_register = False
+        self.register_block_port = None
         self.register_release = None
 
     def record(self, method, request, metadata):
@@ -80,7 +83,11 @@ class FakeProviderStub:
     async def RegisterInstance(self, request, timeout=None, metadata=()):
         self.record("register", request, metadata)
         self.register_started.set()
-        if self.block_register:
+        if (self.register_error is not None
+                and (self.register_error_version is None
+                     or request.version.value == self.register_error_version)):
+            raise self.register_error
+        if self.block_register or request.port.value == self.register_block_port:
             await self.register_release.wait()
         return response_pb2.Response(code={"value": self.register_code},
                                      instance=service_pb2.Instance(id={"value": self.instance_id}))
@@ -626,3 +633,187 @@ async def test_replacement_id_still_cancels_old_schedule(lifecycle):
     assert state.heartbeat_task.cancelled()
     assert len(manager._states) == 1
     assert next(iter(manager._states.values())).request.instance_id == "replacement-id"
+
+
+async def _sdk_event(engine):
+    async def create():
+        return asyncio.Event()
+
+    return await engine._run_async(create())
+
+
+async def _arm_background_reregister(engine, state, stub):
+    async def arm():
+        state.first_register_time -= 31
+        stub.heartbeat_code = ServerCode.NotFoundResource
+        await engine.register_states._heartbeat_once(state)
+        await engine.register_states._heartbeat_once(state)
+
+    await engine._run_async(arm())
+
+
+@pytest.mark.asyncio
+async def test_explicit_overwrite_wins_over_queued_background_reregistration(provider_runtime):
+    provider, engine, stub = provider_runtime
+    await provider.async_register_instance(registration(ttl=5, version="v1", metadata={"release": "v1"}))
+    state = next(iter(engine.register_states._states.values()))
+    release = await _sdk_event(engine)
+    stub.block_register = True
+    stub.register_release = release
+    stub.register_started.clear()
+    update = registration(ttl=5, version="v2", metadata={"release": "v2"})
+    update.auto_heartbeat = True
+    update_task = asyncio.create_task(provider.async_register(update))
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+
+    await _arm_background_reregister(engine, state, stub)
+    assert state.re_register_task is not None
+    await asyncio.sleep(0.2)
+    register_calls = [call[1] for call in stub.calls if call[0] == "register"]
+    assert len(register_calls) == 2
+    assert register_calls[-1].version.value == "v2"
+
+    engine.loop.call_soon_threadsafe(release.set)
+    assert (await update_task).instance_id == "instance-id"
+    assert state.re_register_task.cancelled()
+    assert state.heartbeat_task.cancelled()
+    assert len(engine.register_states._states) == 1
+    current = next(iter(engine.register_states._states.values()))
+    assert current.request.version == "v2"
+    assert current.request.metadata == {"release": "v2"}
+    assert [call[1].version.value for call in stub.calls if call[0] == "register"] == ["v1", "v2"]
+
+    stub.block_register = False
+    await _arm_background_reregister(engine, current, stub)
+    await current.re_register_task
+    last = [call[1] for call in stub.calls if call[0] == "register"][-1]
+    assert last.version.value == "v2"
+    assert dict(last.metadata) == {"release": "v2"}
+
+
+@pytest.mark.asyncio
+async def test_background_reregistration_finishes_before_explicit_overwrite(provider_runtime):
+    provider, engine, stub = provider_runtime
+    await provider.async_register_instance(registration(ttl=5, version="v1", metadata={"release": "v1"}))
+    state = next(iter(engine.register_states._states.values()))
+    release = await _sdk_event(engine)
+    stub.block_register = True
+    stub.register_release = release
+    stub.register_started.clear()
+
+    await _arm_background_reregister(engine, state, stub)
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+    register_calls = [call[1] for call in stub.calls if call[0] == "register"]
+    assert len(register_calls) == 2
+    assert register_calls[-1].version.value == "v1"
+
+    update = registration(ttl=5, version="v2", metadata={"release": "v2"})
+    update.auto_heartbeat = True
+    update_task = asyncio.create_task(provider.async_register(update))
+    await asyncio.sleep(0.2)
+    assert len([call for call in stub.calls if call[0] == "register"]) == 2
+
+    engine.loop.call_soon_threadsafe(release.set)
+    assert (await update_task).instance_id == "instance-id"
+    assert len(engine.register_states._states) == 1
+    current = next(iter(engine.register_states._states.values()))
+    assert current.request.version == "v2"
+    assert current.request.metadata == {"release": "v2"}
+    assert [call[1].version.value for call in stub.calls if call[0] == "register"] == ["v1", "v1", "v2"]
+
+
+@pytest.mark.asyncio
+async def test_deregister_waits_for_inflight_background_reregistration(provider_runtime):
+    provider, engine, stub = provider_runtime
+    await provider.async_register_instance(registration(ttl=5, version="v1"))
+    state = next(iter(engine.register_states._states.values()))
+    release = await _sdk_event(engine)
+    stub.block_register = True
+    stub.register_release = release
+    stub.register_started.clear()
+
+    await _arm_background_reregister(engine, state, stub)
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+    deregister_task = asyncio.create_task(provider.async_deregister(deregistration(instance_id="")))
+    await asyncio.sleep(0.2)
+    assert engine.register_states._states
+
+    engine.loop.call_soon_threadsafe(release.set)
+    await deregister_task
+    assert engine.register_states._states == {}
+    assert stub.calls[-1][0] == "deregister"
+    assert stub.calls[-1][1].id.value == "instance-id"
+
+
+@pytest.mark.asyncio
+async def test_failed_overwrite_keeps_registered_state_and_background_reregistration(provider_runtime):
+    provider, engine, stub = provider_runtime
+    await provider.async_register_instance(registration(ttl=5, version="v1", metadata={"release": "v1"}))
+    state = next(iter(engine.register_states._states.values()))
+    stub.register_error = SDKError(ErrorCode.ErrCodeServerError, "overwrite rejected", 500000)
+    stub.register_error_version = "v2"
+
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register_instance(registration(ttl=5, version="v2", metadata={"release": "v2"}))
+    assert raised.value.server_code == 500000
+    assert next(iter(engine.register_states._states.values())) is state
+    assert not state.heartbeat_task.done()
+
+    await _arm_background_reregister(engine, state, stub)
+    await state.re_register_task
+    assert state.request.version == "v1"
+    assert state.request.metadata == {"release": "v1"}
+    assert [call[1].version.value for call in stub.calls if call[0] == "register"] == ["v1", "v2", "v1"]
+
+
+@pytest.mark.asyncio
+async def test_destroy_cancels_queued_background_reregistration_without_deadlock(provider_runtime):
+    provider, engine, stub = provider_runtime
+    await provider.async_register_instance(registration(ttl=5, version="v1"))
+    state = next(iter(engine.register_states._states.values()))
+    release = await _sdk_event(engine)
+    stub.block_register = True
+    stub.register_release = release
+    stub.register_started.clear()
+    update = registration(ttl=5, version="v2")
+    update.auto_heartbeat = True
+    update_task = asyncio.create_task(provider.async_register(update))
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+
+    await _arm_background_reregister(engine, state, stub)
+    assert state.re_register_task is not None
+    await asyncio.to_thread(provider.destroy)
+    with pytest.raises(asyncio.CancelledError):
+        await update_task
+    assert engine.register_states._states == {}
+    assert not engine.thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_registration_locks_are_per_instance_address(provider_runtime):
+    provider, engine, stub = provider_runtime
+    release = await _sdk_event(engine)
+    stub.register_release = release
+    stub.register_block_port = 8080
+    stub.register_started.clear()
+    blocked = asyncio.create_task(provider.async_register_instance(registration(ttl=5)))
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+
+    other = await provider.async_register_instance(InstanceRegisterRequest(
+        "svc", "service-token", "ns", "127.0.0.1", 8081, ttl=5,
+    ))
+    assert other.instance_id == "instance-id"
+    engine.loop.call_soon_threadsafe(release.set)
+    assert (await blocked).instance_id == "instance-id"
+    assert len(engine.register_states._states) == 2
+
+
+@pytest.mark.asyncio
+async def test_operation_locks_are_not_shared_between_managers():
+    first = RegisterStateManager(None, None, 30000)
+    second = RegisterStateManager(None, None, 30000)
+    try:
+        assert first.operation_lock(registration()) is not second.operation_lock(registration())
+    finally:
+        await first.close()
+        await second.close()

@@ -20,15 +20,22 @@ import copy
 import io
 import threading
 import zipfile
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import grpc
 import pytest
-from polarismesh_specification.api.v1.service_manage import grpcapi_pb2_grpc, response_pb2, service_pb2
+from polarismesh_specification.api.v1.service_manage import contract_pb2, grpcapi_pb2_grpc, response_pb2, service_pb2
 from polarismesh_specification.api.v1.skill_manage import skill_service_pb2 as skill_pb, skill_service_pb2_grpc
 
 from polaris import Configuration, ConsumerAPI, Instance, ProviderAPI, ServiceWatch, SkillAPI, init_context_by_config
-from polaris.pkg.model.contract import GetServiceContractRequest, ServiceContract, ServiceFeature, ServiceFeatureType
+from polaris.pkg.model.contract import (
+    GetServiceContractRequest,
+    InterfaceDescriptor,
+    ServiceContract,
+    ServiceFeature,
+    ServiceFeatureStatus,
+    ServiceFeatureType,
+)
 from polaris.pkg.model.core import EventType, ServiceEventKey
 from polaris.pkg.model.event import SDKEventName, SDKEventType, now_event
 from polaris.pkg.model.error import ErrorCode, SDKError
@@ -331,6 +338,17 @@ def test_provider_context_shutdown_stops_heartbeat_without_implicit_mcp_deregist
     assert not context.engine.thread.is_alive()
 
 
+def test_registration_operation_locks_are_isolated_per_context(runtime):
+    _, first, create = runtime
+    second = create()
+    request = InstanceRegisterRequest(
+        namespace="ns", service="svc", service_token="token", host="127.0.0.1", port=8080,
+    )
+    first_lock = first.get_engine().register_states.operation_lock(request)
+    second_lock = second.get_engine().register_states.operation_lock(request)
+    assert first_lock is not second_lock
+
+
 def test_provider_contract_failure_does_not_change_instance_registration(runtime):
     stub, context, _ = runtime
     stub.contract_error = True
@@ -579,6 +597,185 @@ async def test_contract_sync_and_async_conversion(runtime):
     result = await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest("ns", "mcp"))
     assert result.service_features[0].name == "lookup"
     assert result.protocol == "mcp-streamable-http"
+
+
+@pytest.mark.asyncio
+async def test_contract_query_keeps_legacy_positional_defaults(runtime):
+    stub, context, _ = runtime
+    stub.contract = contract_pb2.ServiceContract(namespace="ns", service="mcp", name="mcp", type="mcp")
+    request = GetServiceContractRequest("ns", "mcp", "mcp-streamable-http", "v1", 1000)
+    await ConsumerAPI(context).async_get_service_contract(request)
+    sent = next(call[1] for call in stub.calls if call[0] == "GetServiceContract")
+    assert (sent.namespace, sent.service, sent.name, sent.type) == ("ns", "mcp", "mcp", "mcp")
+    assert (sent.protocol, sent.version) == ("mcp-streamable-http", "v1")
+    assert sent.id == "" and sent.content == "" and len(sent.service_features) == 0
+
+
+@pytest.mark.asyncio
+async def test_contract_query_sends_explicit_name_and_type(runtime):
+    stub, context, _ = runtime
+    stub.contract = contract_pb2.ServiceContract(
+        namespace="ns", service="shared-service", name="mcp", type="mcp",
+    )
+    identities = [
+        ("mcp", "mcp", "mcp-sse", "v1"),
+        ("mcp", "mcp", "mcp-streamable-http", "v2"),
+        ("inventory", "inventory", "http", "v3"),
+    ]
+    for name, contract_type, protocol, version in identities:
+        await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest(
+            "ns", "shared-service", protocol=protocol, version=version, name=name, type=contract_type,
+        ))
+    sent = [call[1] for call in stub.calls if call[0] == "GetServiceContract"]
+    assert [(item.name, item.type, item.protocol, item.version) for item in sent] == identities
+    assert all(item.namespace == "ns" and item.service == "shared-service" for item in sent)
+
+
+@pytest.mark.asyncio
+async def test_contract_report_and_response_map_complete_fields(runtime):
+    stub, context, _ = runtime
+    provider, consumer = ProviderAPI(context), ConsumerAPI(context)
+    feature = ServiceFeature(
+        ServiceFeatureType.MCP_TOOL, "lookup", "Look up a document", '{"name":"lookup"}',
+        ServiceFeatureStatus.DISABLED, id="feature-id", ctime="feature-ctime", mtime="feature-mtime",
+    )
+    interface = InterfaceDescriptor(
+        "lookup", "POST", "/mcp", '{"name":"lookup"}',
+        id="interface-id", source=1, revision="interface-revision",
+        ctime="interface-ctime", mtime="interface-mtime", namespace="ns", service="mcp",
+        protocol="mcp-streamable-http", version="v1", type="mcp", content_digest="interface-digest",
+    )
+    contract = ServiceContract(
+        "ns", "mcp", "mcp-streamable-http", "v1", 1000, "mcp", "revision", "content",
+        [feature], [interface],
+        id="contract-id", metadata={"owner": "team"}, content_digest="digest",
+        status="enabled", ctime="contract-ctime", mtime="contract-mtime",
+    )
+    await provider.async_report_service_contract(contract)
+    sent = next(call[1] for call in stub.calls if call[0] == "ReportServiceContract")
+    assert (sent.id, sent.name, sent.type, sent.namespace, sent.service) == (
+        "contract-id", "mcp", "mcp", "ns", "mcp",
+    )
+    assert (sent.protocol, sent.version, sent.revision, sent.content) == (
+        "mcp-streamable-http", "v1", "revision", "content",
+    )
+    assert dict(sent.metadata) == {"owner": "team"}
+    assert (sent.content_digest, sent.status, sent.ctime, sent.mtime) == (
+        "digest", "enabled", "contract-ctime", "contract-mtime",
+    )
+    sent_feature, sent_interface = sent.service_features[0], sent.interfaces[0]
+    assert (sent_feature.id, sent_feature.type, sent_feature.name, sent_feature.description) == (
+        "feature-id", ServiceFeatureType.MCP_TOOL, "lookup", "Look up a document",
+    )
+    assert (sent_feature.content, sent_feature.status, sent_feature.ctime, sent_feature.mtime) == (
+        '{"name":"lookup"}', ServiceFeatureStatus.DISABLED, "feature-ctime", "feature-mtime",
+    )
+    assert (sent_interface.id, sent_interface.source, sent_interface.revision) == (
+        "interface-id", 1, "interface-revision",
+    )
+    assert (sent_interface.ctime, sent_interface.mtime, sent_interface.namespace) == (
+        "interface-ctime", "interface-mtime", "ns",
+    )
+    assert (sent_interface.service, sent_interface.protocol, sent_interface.version) == (
+        "mcp", "mcp-streamable-http", "v1",
+    )
+    assert (sent_interface.type, sent_interface.content_digest, sent_interface.content) == (
+        "mcp", "interface-digest", '{"name":"lookup"}',
+    )
+
+    stub.contract = contract_pb2.ServiceContract(
+        id="server-contract-id", name="mcp", type="mcp", namespace="ns", service="mcp",
+        protocol="mcp-streamable-http", version="v1", revision="server-revision",
+        content="server-content", metadata={"owner": "server"}, content_digest="server-digest",
+        status="disabled", ctime="server-ctime", mtime="server-mtime",
+        service_features=[contract_pb2.ServiceFeature(
+            id="server-feature-id", type=ServiceFeatureType.MCP_TOOL, name="server-lookup",
+            description="server-description", content="server-feature-content",
+            status=ServiceFeatureStatus.DISABLED, ctime="server-feature-ctime",
+            mtime="server-feature-mtime",
+        )],
+        interfaces=[contract_pb2.InterfaceDescriptor(
+            id="server-interface-id", name="server-lookup", method="GET", path="/server",
+            content="server-interface-content", source=1, revision="server-interface-revision",
+            ctime="server-interface-ctime", mtime="server-interface-mtime", namespace="ns",
+            service="mcp", protocol="mcp-streamable-http", version="v1", type="mcp",
+            content_digest="server-interface-digest",
+        )],
+    )
+    result = await consumer.async_get_service_contract(GetServiceContractRequest(
+        "ns", "mcp", "mcp-streamable-http", "v1", name="mcp", type="mcp",
+    ))
+    assert (result.id, result.name, result.type, result.namespace, result.service) == (
+        "server-contract-id", "mcp", "mcp", "ns", "mcp",
+    )
+    assert (result.protocol, result.version, result.revision, result.content) == (
+        "mcp-streamable-http", "v1", "server-revision", "server-content",
+    )
+    assert result.metadata == {"owner": "server"}
+    assert (result.content_digest, result.status, result.ctime, result.mtime) == (
+        "server-digest", "disabled", "server-ctime", "server-mtime",
+    )
+    result_feature, result_interface = result.service_features[0], result.interfaces[0]
+    assert (result_feature.id, result_feature.name, result_feature.status) == (
+        "server-feature-id", "server-lookup", ServiceFeatureStatus.DISABLED,
+    )
+    assert (result_feature.ctime, result_feature.mtime) == (
+        "server-feature-ctime", "server-feature-mtime",
+    )
+    assert (result_interface.id, result_interface.source, result_interface.revision) == (
+        "server-interface-id", 1, "server-interface-revision",
+    )
+    assert (result_interface.namespace, result_interface.service, result_interface.protocol) == (
+        "ns", "mcp", "mcp-streamable-http",
+    )
+    assert (result_interface.version, result_interface.type, result_interface.content_digest) == (
+        "v1", "mcp", "server-interface-digest",
+    )
+
+
+@pytest.mark.asyncio
+async def test_contract_report_sends_empty_lists_and_legacy_identity(runtime):
+    stub, context, _ = runtime
+    await ProviderAPI(context).async_report_service_contract(ServiceContract(
+        "ns", "mcp", "mcp-streamable-http", "v1",
+    ))
+    sent = next(call[1] for call in stub.calls if call[0] == "ReportServiceContract")
+    assert (sent.name, sent.type, sent.namespace, sent.service) == ("mcp", "mcp", "ns", "mcp")
+    assert len(sent.service_features) == 0 and len(sent.interfaces) == 0
+    assert sent.id == "" and sent.content == "" and dict(sent.metadata) == {}
+
+
+@pytest.mark.asyncio
+async def test_contract_sync_and_async_requests_and_results_match(runtime):
+    stub, context, _ = runtime
+    provider, consumer = ProviderAPI(context), ConsumerAPI(context)
+    report = ServiceContract(
+        "ns", "mcp", "mcp-streamable-http", "v1", 1000, "mcp", "rev", "content",
+        [ServiceFeature(ServiceFeatureType.MCP_TOOL, "lookup")],
+        [InterfaceDescriptor("lookup", "POST", "/mcp", '{"name":"lookup"}', type="mcp")],
+        metadata={"k": "v"}, content_digest="digest",
+    )
+    await asyncio.to_thread(provider.report_service_contract, copy.deepcopy(report))
+    await provider.async_report_service_contract(copy.deepcopy(report))
+    sent = [call[1] for call in stub.calls if call[0] == "ReportServiceContract"]
+    assert len(sent) == 2
+    assert sent[0].SerializeToString() == sent[1].SerializeToString()
+
+    stub.contract = contract_pb2.ServiceContract(
+        id="server-id", name="mcp", type="mcp", namespace="ns", service="mcp",
+        protocol="mcp-streamable-http", version="v1", revision="rev", content="content",
+        metadata={"k": "v"}, content_digest="digest",
+        service_features=[contract_pb2.ServiceFeature(
+            id="feature-id", type=ServiceFeatureType.MCP_TOOL, name="lookup",
+        )],
+    )
+    query = GetServiceContractRequest(
+        "ns", "mcp", "mcp-streamable-http", "v1", name="mcp", type="mcp",
+    )
+    sync_result = await asyncio.to_thread(consumer.get_service_contract, copy.deepcopy(query))
+    async_result = await consumer.async_get_service_contract(copy.deepcopy(query))
+    assert asdict(sync_result) == asdict(async_result)
+    assert sync_result.id == "server-id" and sync_result.service_features[0].id == "feature-id"
 
 
 @pytest.mark.asyncio
@@ -845,9 +1042,16 @@ async def test_skill_and_contract_generated_stubs_use_separate_real_grpc_channel
         }, apply_env=False)
         context = init_context_by_config(config)
         from polaris.api.provider import ProviderAPI
-        await ProviderAPI(context).async_report_service_contract(ServiceContract("ns", "mcp", protocol="mcp-sse"))
-        received = await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest("ns", "mcp"))
+        await ProviderAPI(context).async_report_service_contract(ServiceContract(
+            "ns", "mcp", "mcp-sse", "v1", 1000, "mcp", type="mcp",
+            service_features=[ServiceFeature(ServiceFeatureType.MCP_TOOL, "lookup")],
+        ))
+        received = await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest(
+            "ns", "mcp", "mcp-sse", "v1", name="mcp", type="mcp",
+        ))
         assert received.protocol == "mcp-sse"
+        assert received.name == "mcp" and received.type == "mcp"
+        assert received.service_features[0].name == "lookup"
         api = SkillAPI(context)
         assert (await api.async_get_skill(SkillGetRequest("ns", "lookup"))).content == "# lookup"
         assert (await api.async_list_skills(SkillListRequest(namespace="ns"))).total == 1

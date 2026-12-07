@@ -47,6 +47,9 @@ class ServiceFeature:
     description: str = ""
     content: str = ""
     status: int = ServiceFeatureStatus.ENABLED
+    id: str = field(default="", kw_only=True)
+    ctime: str = field(default="", kw_only=True)
+    mtime: str = field(default="", kw_only=True)
 
 
 @dataclass
@@ -57,17 +60,30 @@ class InterfaceDescriptor:
     method: str = ""
     path: str = ""
     content: str = ""
+    id: str = field(default="", kw_only=True)
+    source: int = field(default=0, kw_only=True)
+    revision: str = field(default="", kw_only=True)
+    ctime: str = field(default="", kw_only=True)
+    mtime: str = field(default="", kw_only=True)
+    namespace: str = field(default="", kw_only=True)
+    service: str = field(default="", kw_only=True)
+    protocol: str = field(default="", kw_only=True)
+    version: str = field(default="", kw_only=True)
+    type: str = field(default="", kw_only=True)
+    content_digest: str = field(default="", kw_only=True)
 
 
 @dataclass
 class GetServiceContractRequest:
-    """Identify a service contract by namespace, service, protocol and version."""
+    """Identify a service contract by namespace, service, name, type, protocol and version."""
 
     namespace: str
     service: str
     protocol: str = ""
     version: str = ""
     timeout: int = 0
+    name: str = ""
+    type: str = field(default="", kw_only=True)
 
     def validate(self):
         """Check the service identity and timeout."""
@@ -79,11 +95,16 @@ class GetServiceContractRequest:
 class ServiceContract(GetServiceContractRequest):
     """A service contract used for reporting and retrieval."""
 
-    name: str = ""
     revision: str = ""
     content: str = ""
     service_features: list[ServiceFeature] = field(default_factory=list)
     interfaces: list[InterfaceDescriptor] = field(default_factory=list)
+    id: str = field(default="", kw_only=True)
+    metadata: dict[str, str] = field(default_factory=dict, kw_only=True)
+    content_digest: str = field(default="", kw_only=True)
+    status: str = field(default="", kw_only=True)
+    ctime: str = field(default="", kw_only=True)
+    mtime: str = field(default="", kw_only=True)
 
 
 ReportServiceContractRequest = ServiceContract

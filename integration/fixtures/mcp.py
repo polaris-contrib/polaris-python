@@ -47,6 +47,7 @@ MCP_SERVER_NAME = "mcp-server-name"
 MCP_PROTOCOL_VERSION = "mcp-protocol-version"
 MCP_ENDPOINT_PATH = "mcp-endpoint-path"
 MCP_PROTOCOLS = ("mcp-streamable-http", "mcp-sse")
+MCP_CONTRACT_TYPE = "mcp"
 
 
 def endpoint(instance, *, scheme="http"):
@@ -123,7 +124,8 @@ def contract(args):
     return ServiceContract(
         namespace=args.namespace,
         service=args.service,
-        name=args.service,
+        name=MCP_CONTRACT_TYPE,
+        type=MCP_CONTRACT_TYPE,
         protocol=args.protocol,
         version=args.version,
         service_features=features,
@@ -195,6 +197,7 @@ def run(args):
             raise SDKError(ErrorCode.ErrCodeAPIInstanceNotFound, "selected instance does not match this MCP fixture")
         contract_request = GetServiceContractRequest(
             args.namespace, args.service, args.protocol, args.version, args.timeout,
+            name=MCP_CONTRACT_TYPE, type=MCP_CONTRACT_TYPE,
         )
         deadline = time.monotonic() + args.timeout / 1000
         while True:

@@ -195,16 +195,22 @@ class RegisterStateManager:
             await asyncio.sleep(delay)
         if not self._active(state):
             return
-        try:
-            response = await self._register(state.request)
-            state.request.instance_id = response.instance_id
-            state.instance_ids.add(response.instance_id)
-            state.heartbeat_fail_count = 0
-            state.re_register_count = 0
-            base_logger.info(
-                "instance re-registered namespace=%s service=%s host=%s port=%s instanceId=%s",
-                state.request.namespace, state.request.service,
-                state.request.host, state.request.port, response.instance_id,
-            )
-        except Exception as error:
-            logger.warning("instance re-registration failed for %s: %s", _instance_key(state.request), error)
+        # Explicit registration and deregistration use the same lock, so a
+        # stale snapshot cannot overtake an in-flight overwrite.
+        async with self.operation_lock(state.request):
+            if not self._active(state):
+                return
+            try:
+                response = await self._register(state.request)
+                state.request.instance_id = response.instance_id
+                state.instance_ids.add(response.instance_id)
+                state.heartbeat_fail_count = 0
+                state.re_register_count = 0
+                base_logger.info(
+                    "instance re-registered namespace=%s service=%s host=%s port=%s instanceId=%s",
+                    state.request.namespace, state.request.service,
+                    state.request.host, state.request.port, response.instance_id,
+                )
+            except Exception as error:
+                logger.warning("instance re-registration failed for %s: %s",
+                               _instance_key(state.request), error)

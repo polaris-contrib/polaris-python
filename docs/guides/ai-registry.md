@@ -42,12 +42,65 @@ metadata = {
 注册协议支持 `mcp-streamable-http` 和 `mcp-sse`，默认路径分别为
 `/mcp` 和 `/sse`。`Instance.version` 表示 MCP Server 版本。
 
-服务契约通过：
+服务契约使用 `ServiceContract` 上报、`GetServiceContractRequest` 查询。契约身份由
+`namespace`、`service`、`name`、`type`、`protocol` 和 `version` 共同确定：
 
 ```python
+from polaris.pkg.model.contract import (
+    GetServiceContractRequest,
+    InterfaceDescriptor,
+    ServiceContract,
+    ServiceFeature,
+    ServiceFeatureType,
+)
+
+features = [
+    ServiceFeature(
+        ServiceFeatureType.MCP_TOOL,
+        "lookup",
+        "Look up a document",
+        '{"name": "lookup", "inputSchema": {"type": "object"}}',
+    ),
+]
+interfaces = [
+    InterfaceDescriptor(
+        "lookup", "POST", "/mcp", '{"name": "lookup"}',
+        type="mcp", protocol="mcp-streamable-http", version="v1",
+    ),
+]
+contract = ServiceContract(
+    namespace="default",
+    service="polaris-python-mcp",
+    name="mcp",
+    type="mcp",
+    protocol="mcp-streamable-http",
+    version="v1",
+    service_features=features,
+    interfaces=interfaces,
+    metadata={"owner": "team"},
+)
 provider.report_service_contract(contract)
-consumer.get_service_contract(request)
+
+request = GetServiceContractRequest(
+    namespace="default",
+    service="polaris-python-mcp",
+    name="mcp",
+    type="mcp",
+    protocol="mcp-streamable-http",
+    version="v1",
+)
+result = consumer.get_service_contract(request)
 ```
+
+`name` 缺省时取 `service`，`type` 缺省时取 `name`；因此旧调用
+`GetServiceContractRequest("default", "svc")` 仍按 `name=type="svc"` 查询。MCP
+契约按约定使用 `name="mcp"`、`type="mcp"`，与 Go MCP 扩展一致。
+
+查询只发送身份字段；`timeout` 是本地 RPC 毫秒预算。上报会传递 name/type、
+namespace/service、protocol/version、revision、content、metadata、service_features
+和 interfaces。公开响应保留服务端返回的 `id`、`status`、`ctime`、`mtime`、
+`content_digest` 以及 feature/interface 的服务端生成字段。服务端分配 feature ID、
+设置 interface source 并计算摘要，客户端以响应值为准。
 
 契约上报失败不会回滚已注册实例。SDK 不自动生成 Tool、Resource 或 Prompt 定义，
 也不实现 MCP Client、`tools/list`、Tool 调用或协议过滤；这些由 AgentScope/LangGraph

@@ -110,6 +110,7 @@ def test_fixture_ordinary_provider_consumer_roundtrip(runtime, capsys, protocol,
     assert registration.protocol.value == protocol and registration.version.value == "v1"
     assert dict(registration.metadata) == {"mcp-server-name": "mcp", "mcp-protocol-version": "2025-06-18",
                                            "mcp-endpoint-path": path}
+    assert stub.contract.name == "mcp" and stub.contract.type == "mcp"
     assert [json.loads(item.content)["name"] for item in stub.contract.service_features] == result["features"]
     assert all(item.status == 0 for item in stub.contract.service_features)
     assert stub.calls[-1][1].id.value == "mcp-node" and not stub.instances
