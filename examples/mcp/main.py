@@ -42,6 +42,7 @@ from polaris.pkg.model.service import GetInstancesRequest
 
 
 MCP_PROTOCOLS = ("mcp-streamable-http", "mcp-sse")
+MCP_CONTRACT_TYPE = "mcp"
 
 
 def mcp_endpoint(instance):
@@ -78,7 +79,8 @@ def mcp_contract(args):
     return ServiceContract(
         namespace=args.namespace,
         service=args.service,
-        name=args.service,
+        name=MCP_CONTRACT_TYPE,
+        type=MCP_CONTRACT_TYPE,
         protocol=args.protocol,
         version=args.version,
         service_features=features,
@@ -172,6 +174,8 @@ def run(args):
             args.protocol,
             args.version,
             args.timeout,
+            name=MCP_CONTRACT_TYPE,
+            type=MCP_CONTRACT_TYPE,
         )
         contract = wait_for_contract(consumer, contract_request, args.timeout)
         print(json.dumps({

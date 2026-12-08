@@ -44,6 +44,7 @@ def main():
         assert methods.count("register") == methods.count("contract") == methods.count("deregister") == 1
         assert "heartbeat" in methods
         assert not stub.instances
+        assert stub.contract.name == "mcp" and stub.contract.type == "mcp"
         assert [item.name for item in stub.contract.service_features] == ["lookup", "document", "summarize"]
         assert all(item.status == 0 for item in stub.contract.service_features)
         print(json.dumps({"mcp": "passed", "heartbeat": methods.count("heartbeat"), "deregistered": True}))

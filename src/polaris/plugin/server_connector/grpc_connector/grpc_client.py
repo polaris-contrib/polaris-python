@@ -38,7 +38,8 @@ from polaris.pkg.model.server import (
 from polaris.pkg.model.service import GetOneInstanceRequest, InstancesResponse
 from ..base import BaseServerConnector
 from ..convert import (
-    contract_request_to_proto,
+    contract_query_to_proto,
+    contract_report_to_proto,
     contract_response_from_proto,
     deregister_request_to_proto,
     discover_request_to_proto,
@@ -198,11 +199,14 @@ class GrpcConnector(BaseServerConnector):
         connection._addresses = addresses
         return connection
 
-    async def register_instance(self, request: InstanceRegisterRequest) -> InstanceRegisterResponse:
+    async def register_instance(
+        self, request: InstanceRegisterRequest, *, wait_for_write: bool = False,
+    ) -> InstanceRegisterResponse:
         connection = await self._connection()
         async with self._request_slot():
             response = await connection.register_instance(
                 register_request_to_proto(request), auto_heartbeat=request.auto_heartbeat,
+                wait_for_write=wait_for_write,
             )
         ensure_response(response, (ServerCode.ExecuteSuccess, ServerCode.ExistedResource))
         instance_id = response.instance.id.value if response.HasField("instance") else ""
@@ -340,7 +344,7 @@ class GrpcConnector(BaseServerConnector):
         connection = await self._connection()
         async with self._request_slot():
             response = await connection._unary(
-                "ReportServiceContract", contract_request_to_proto(request),
+                "ReportServiceContract", contract_report_to_proto(request),
                 timeout_seconds=request.timeout / 1000 if request.timeout else None,
             )
         ensure_response(response)
@@ -350,7 +354,7 @@ class GrpcConnector(BaseServerConnector):
         connection = await self._connection()
         async with self._request_slot():
             response = await connection._unary(
-                "GetServiceContract", contract_request_to_proto(request),
+                "GetServiceContract", contract_query_to_proto(request),
                 timeout_seconds=request.timeout / 1000 if request.timeout else None,
             )
         ensure_response(response)

@@ -24,9 +24,13 @@ from polarismesh_specification.api.v1.service_manage.service_pb2 import (
 )
 
 from polaris.pkg.model.server import *
-from dataclasses import asdict
 from polarismesh_specification.api.v1.service_manage import contract_pb2
-from polaris.pkg.model.contract import InterfaceDescriptor, ServiceContract, ServiceFeature
+from polaris.pkg.model.contract import (
+    GetServiceContractRequest,
+    InterfaceDescriptor,
+    ServiceContract,
+    ServiceFeature,
+)
 
 
 # 注册服务请求转成proto
@@ -127,23 +131,93 @@ def heartbeat_request_to_proto(request: InstanceHeartbeatRequest):
     return pb_heartbeat
 
 
-def contract_request_to_proto(request):
-    """Convert public contract models into the specification request."""
-    values = {key: getattr(request, key) for key in ("namespace", "service", "protocol", "version")}
-    values["name"] = getattr(request, "name", "") or request.service
-    if isinstance(request, ServiceContract):
-        values.update(name=request.name or request.service, revision=request.revision, content=request.content,
-                      service_features=[asdict(feature) for feature in request.service_features],
-                      interfaces=[asdict(interface) for interface in request.interfaces])
-    return contract_pb2.ServiceContract(**values)
+def _feature_to_proto(feature: ServiceFeature):
+    return contract_pb2.ServiceFeature(
+        type=feature.type, name=feature.name, description=feature.description,
+        content=feature.content, status=feature.status, ctime=feature.ctime, mtime=feature.mtime,
+    )
+
+
+def _interface_to_proto(interface: InterfaceDescriptor):
+    return contract_pb2.InterfaceDescriptor(
+        name=interface.name, method=interface.method, path=interface.path,
+        content=interface.content, source=interface.source, revision=interface.revision,
+        ctime=interface.ctime, mtime=interface.mtime, namespace=interface.namespace,
+        service=interface.service, protocol=interface.protocol, version=interface.version,
+        type=interface.type, content_digest=interface.content_digest,
+    )
+
+
+def contract_query_to_proto(request: GetServiceContractRequest):
+    """Convert a lookup into identity fields only.
+
+    ``ServiceContract`` extends the query model, so a result can be passed back
+    into a lookup; revision, content and capability details must not leak into it.
+    """
+    name = request.name or request.service
+    return contract_pb2.ServiceContract(
+        namespace=request.namespace,
+        service=request.service,
+        protocol=request.protocol,
+        version=request.version,
+        name=name,
+        type=request.type or name,
+    )
+
+
+def contract_report_to_proto(request: ServiceContract):
+    """Convert a report without a client-supplied contract ID.
+
+    The server derives contract, feature and interface IDs. Sending copied IDs
+    could update a different version or collide with an existing interface row.
+    """
+    name = request.name or request.service
+    return contract_pb2.ServiceContract(
+        namespace=request.namespace,
+        service=request.service,
+        protocol=request.protocol,
+        version=request.version,
+        name=name,
+        type=request.type or name,
+        revision=request.revision,
+        content=request.content,
+        metadata=dict(request.metadata or {}),
+        content_digest=request.content_digest,
+        status=request.status,
+        ctime=request.ctime,
+        mtime=request.mtime,
+        service_features=[
+            _feature_to_proto(feature) for feature in request.service_features or []
+        ],
+        interfaces=[
+            _interface_to_proto(interface) for interface in request.interfaces or []
+        ],
+    )
 
 
 def contract_response_from_proto(response):
     """Expose a contract without protobuf objects in the public result."""
     return ServiceContract(
         namespace=response.namespace, service=response.service, protocol=response.protocol,
-        version=response.version, name=response.name, revision=response.revision, content=response.content,
-        service_features=[ServiceFeature(item.type, item.name, item.description, item.content, item.status)
-                          for item in response.service_features],
-        interfaces=[InterfaceDescriptor(item.name, item.method, item.path, item.content) for item in response.interfaces],
+        version=response.version, name=response.name, type=response.type,
+        revision=response.revision, content=response.content,
+        service_features=[
+            ServiceFeature(
+                item.type, item.name, item.description, item.content, item.status,
+                id=item.id, ctime=item.ctime, mtime=item.mtime,
+            )
+            for item in response.service_features
+        ],
+        interfaces=[
+            InterfaceDescriptor(
+                item.name, item.method, item.path, item.content,
+                id=item.id, source=item.source, revision=item.revision,
+                ctime=item.ctime, mtime=item.mtime, namespace=item.namespace,
+                service=item.service, protocol=item.protocol, version=item.version,
+                type=item.type, content_digest=item.content_digest,
+            )
+            for item in response.interfaces
+        ],
+        id=response.id, metadata=dict(response.metadata), content_digest=response.content_digest,
+        status=response.status, ctime=response.ctime, mtime=response.mtime,
     )

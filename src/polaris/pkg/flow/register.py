@@ -59,7 +59,7 @@ class RegisterStateManager:
 
     def __init__(
         self,
-        register: Callable[[InstanceRegisterRequest], Awaitable[InstanceRegisterResponse]],
+        register: Callable[..., Awaitable[InstanceRegisterResponse]],
         heartbeat: Callable[[InstanceHeartbeatRequest], Awaitable[None]],
         min_register_interval: int,
     ) -> None:
@@ -71,11 +71,19 @@ class RegisterStateManager:
         self._closed = False
 
     def _key_for(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> InstanceKey:
+        if isinstance(request, InstanceRegisterRequest):
+            # A stale instance ID from a reused request must not move the lock to
+            # the old address; registration always targets the request address.
+            return _instance_key(request)
         if request.instance_id:
             for key, state in self._states.items():
                 if request.instance_id in state.instance_ids:
                     return key
         return _instance_key(request)
+
+    def contains(self, request: InstanceRegisterRequest) -> bool:
+        """Return whether the address already has a heartbeat snapshot."""
+        return _instance_key(request) in self._states
 
     def operation_lock(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> asyncio.Lock:
         """Serialize explicit registration and deregistration for the same instance."""
@@ -89,11 +97,15 @@ class RegisterStateManager:
     async def put(self, request: InstanceRegisterRequest) -> None:
         """Replace an instance's schedule without creating duplicate heartbeat tasks."""
         previous = self._states.pop(_instance_key(request), None)
+        previous_ids = set(previous.instance_ids) if previous is not None else set()
         if previous is not None:
             await self._cancel([previous])
         if self._closed:
             return
         state = RegisterState(copy.deepcopy(request), asyncio.get_running_loop().time())
+        # Keep every ID seen for this address so ID-only deregistration still works
+        # after a background recovery followed by an explicit overwrite.
+        state.instance_ids.update(previous_ids)
         state.instance_ids.add(request.instance_id)
         self._states[_instance_key(request)] = state
         state.heartbeat_task = asyncio.create_task(self._run_heartbeat(state))
@@ -101,6 +113,12 @@ class RegisterStateManager:
             "instance heartbeat task started namespace=%s service=%s host=%s port=%s ttl=%ss",
             request.namespace, request.service, request.host, request.port, request.ttl,
         )
+
+    async def discard(self, request: InstanceRegisterRequest) -> None:
+        """Drop a snapshot after a successful non-heartbeat overwrite, without an RPC."""
+        state = self._states.pop(_instance_key(request), None)
+        if state is not None:
+            await self._cancel([state])
 
     async def remove(
         self, request: InstanceRegisterRequest | InstanceDeRegisterRequest,
@@ -195,16 +213,22 @@ class RegisterStateManager:
             await asyncio.sleep(delay)
         if not self._active(state):
             return
-        try:
-            response = await self._register(state.request)
-            state.request.instance_id = response.instance_id
-            state.instance_ids.add(response.instance_id)
-            state.heartbeat_fail_count = 0
-            state.re_register_count = 0
-            base_logger.info(
-                "instance re-registered namespace=%s service=%s host=%s port=%s instanceId=%s",
-                state.request.namespace, state.request.service,
-                state.request.host, state.request.port, response.instance_id,
-            )
-        except Exception as error:
-            logger.warning("instance re-registration failed for %s: %s", _instance_key(state.request), error)
+        # Explicit registration and deregistration use the same lock, so a
+        # stale snapshot cannot overtake an in-flight overwrite.
+        async with self.operation_lock(state.request):
+            if not self._active(state):
+                return
+            try:
+                response = await self._register(state.request, wait_for_write=True)
+                state.request.instance_id = response.instance_id
+                state.instance_ids.add(response.instance_id)
+                state.heartbeat_fail_count = 0
+                state.re_register_count = 0
+                base_logger.info(
+                    "instance re-registered namespace=%s service=%s host=%s port=%s instanceId=%s",
+                    state.request.namespace, state.request.service,
+                    state.request.host, state.request.port, response.instance_id,
+                )
+            except Exception as error:
+                logger.warning("instance re-registration failed for %s: %s",
+                               _instance_key(state.request), error)
