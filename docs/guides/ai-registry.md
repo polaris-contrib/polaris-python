@@ -96,11 +96,17 @@ result = consumer.get_service_contract(request)
 `GetServiceContractRequest("default", "svc")` 仍按 `name=type="svc"` 查询。MCP
 契约按约定使用 `name="mcp"`、`type="mcp"`，与 Go MCP 扩展一致。
 
+服务端按有效 `type` 定位契约：`type` 非空时使用 `type`，只有 `type` 为空时才取
+`name`。固定 namespace、service、protocol 和 version 后，仅修改 `name` 不会得到
+另一份契约。
+
 查询只发送身份字段；`timeout` 是本地 RPC 毫秒预算。上报会传递 name/type、
 namespace/service、protocol/version、revision、content、metadata、service_features
-和 interfaces。公开响应保留服务端返回的 `id`、`status`、`ctime`、`mtime`、
-`content_digest` 以及 feature/interface 的服务端生成字段。服务端分配 feature ID、
-设置 interface source 并计算摘要，客户端以响应值为准。
+和 interfaces，不发送契约、feature 或 interface 的 `id`。服务端按身份字段计算
+契约 ID，并生成 feature ID 和 interface ID，因此把查询结果复制到新版本再上报
+不会写回旧版本。公开响应保留服务端返回的 `id`、`status`、`ctime`、`mtime`、
+`content_digest` 以及 feature/interface 的服务端生成字段。服务端设置 interface
+source 并计算摘要，客户端以响应值为准。
 
 契约上报失败不会回滚已注册实例。SDK 不自动生成 Tool、Resource 或 Prompt 定义，
 也不实现 MCP Client、`tools/list`、Tool 调用或协议过滤；这些由 AgentScope/LangGraph

@@ -25,7 +25,12 @@ from polarismesh_specification.api.v1.service_manage.service_pb2 import (
 
 from polaris.pkg.model.server import *
 from polarismesh_specification.api.v1.service_manage import contract_pb2
-from polaris.pkg.model.contract import InterfaceDescriptor, ServiceContract, ServiceFeature
+from polaris.pkg.model.contract import (
+    GetServiceContractRequest,
+    InterfaceDescriptor,
+    ServiceContract,
+    ServiceFeature,
+)
 
 
 # 注册服务请求转成proto
@@ -128,14 +133,14 @@ def heartbeat_request_to_proto(request: InstanceHeartbeatRequest):
 
 def _feature_to_proto(feature: ServiceFeature):
     return contract_pb2.ServiceFeature(
-        id=feature.id, type=feature.type, name=feature.name, description=feature.description,
+        type=feature.type, name=feature.name, description=feature.description,
         content=feature.content, status=feature.status, ctime=feature.ctime, mtime=feature.mtime,
     )
 
 
 def _interface_to_proto(interface: InterfaceDescriptor):
     return contract_pb2.InterfaceDescriptor(
-        id=interface.id, name=interface.name, method=interface.method, path=interface.path,
+        name=interface.name, method=interface.method, path=interface.path,
         content=interface.content, source=interface.source, revision=interface.revision,
         ctime=interface.ctime, mtime=interface.mtime, namespace=interface.namespace,
         service=interface.service, protocol=interface.protocol, version=interface.version,
@@ -143,30 +148,51 @@ def _interface_to_proto(interface: InterfaceDescriptor):
     )
 
 
-def contract_request_to_proto(request):
-    """Convert public contract models into the specification request."""
+def contract_query_to_proto(request: GetServiceContractRequest):
+    """Convert a lookup into identity fields only.
+
+    ``ServiceContract`` extends the query model, so a result can be passed back
+    into a lookup; revision, content and capability details must not leak into it.
+    """
     name = request.name or request.service
-    values = {
-        "namespace": request.namespace,
-        "service": request.service,
-        "protocol": request.protocol,
-        "version": request.version,
-        "name": name,
-        "type": request.type or name,
-    }
-    if isinstance(request, ServiceContract):
-        values.update(
-            id=request.id, revision=request.revision, content=request.content,
-            metadata=dict(request.metadata or {}), content_digest=request.content_digest,
-            status=request.status, ctime=request.ctime, mtime=request.mtime,
-            service_features=[
-                _feature_to_proto(feature) for feature in request.service_features or []
-            ],
-            interfaces=[
-                _interface_to_proto(interface) for interface in request.interfaces or []
-            ],
-        )
-    return contract_pb2.ServiceContract(**values)
+    return contract_pb2.ServiceContract(
+        namespace=request.namespace,
+        service=request.service,
+        protocol=request.protocol,
+        version=request.version,
+        name=name,
+        type=request.type or name,
+    )
+
+
+def contract_report_to_proto(request: ServiceContract):
+    """Convert a report without a client-supplied contract ID.
+
+    The server derives contract, feature and interface IDs. Sending copied IDs
+    could update a different version or collide with an existing interface row.
+    """
+    name = request.name or request.service
+    return contract_pb2.ServiceContract(
+        namespace=request.namespace,
+        service=request.service,
+        protocol=request.protocol,
+        version=request.version,
+        name=name,
+        type=request.type or name,
+        revision=request.revision,
+        content=request.content,
+        metadata=dict(request.metadata or {}),
+        content_digest=request.content_digest,
+        status=request.status,
+        ctime=request.ctime,
+        mtime=request.mtime,
+        service_features=[
+            _feature_to_proto(feature) for feature in request.service_features or []
+        ],
+        interfaces=[
+            _interface_to_proto(interface) for interface in request.interfaces or []
+        ],
+    )
 
 
 def contract_response_from_proto(response):

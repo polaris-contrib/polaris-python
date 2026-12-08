@@ -123,7 +123,7 @@ class FakeConnection:
     def __init__(self) -> None:
         self.instance = None
 
-    async def register_instance(self, instance, auto_heartbeat=False):
+    async def register_instance(self, instance, auto_heartbeat=False, wait_for_write=False):
         self.instance = instance
         return response_pb2.Response(
             code={"value": 200000},
@@ -217,7 +217,7 @@ async def test_request_queue_size_bounds_concurrent_connector_requests():
     calls = 0
 
     class BlockingConnection:
-        async def register_instance(self, request, auto_heartbeat=False):
+        async def register_instance(self, request, auto_heartbeat=False, wait_for_write=False):
             nonlocal calls
             calls += 1
             entered.set()

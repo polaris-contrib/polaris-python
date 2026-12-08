@@ -387,9 +387,14 @@ class GrpcConnection:
         ))
 
     async def register_instance(self, instance: service_pb2.Instance,
-                                auto_heartbeat: bool = False) -> response_pb2.Response:
-        """Register an instance using the headers sent by polaris-java."""
-        metadata = (("async-regis", "true"),) if auto_heartbeat else ()
+                                auto_heartbeat: bool = False,
+                                wait_for_write: bool = False) -> response_pb2.Response:
+        """Register an instance using the headers sent by polaris-java.
+
+        ``async-regis`` lets the server answer before a batched write is committed.
+        Callers that serialize an overwrite must wait for that write instead.
+        """
+        metadata = (("async-regis", "true"),) if auto_heartbeat and not wait_for_write else ()
         return await self._unary("RegisterInstance", instance, metadata)
 
     async def deregister_instance(self, instance: service_pb2.Instance) -> response_pb2.Response:

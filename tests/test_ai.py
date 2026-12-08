@@ -653,9 +653,9 @@ async def test_contract_report_and_response_map_complete_fields(runtime):
     )
     await provider.async_report_service_contract(contract)
     sent = next(call[1] for call in stub.calls if call[0] == "ReportServiceContract")
-    assert (sent.id, sent.name, sent.type, sent.namespace, sent.service) == (
-        "contract-id", "mcp", "mcp", "ns", "mcp",
-    )
+    # The server derives the contract ID from identity fields.
+    assert sent.id == ""
+    assert (sent.name, sent.type, sent.namespace, sent.service) == ("mcp", "mcp", "ns", "mcp")
     assert (sent.protocol, sent.version, sent.revision, sent.content) == (
         "mcp-streamable-http", "v1", "revision", "content",
     )
@@ -665,13 +665,13 @@ async def test_contract_report_and_response_map_complete_fields(runtime):
     )
     sent_feature, sent_interface = sent.service_features[0], sent.interfaces[0]
     assert (sent_feature.id, sent_feature.type, sent_feature.name, sent_feature.description) == (
-        "feature-id", ServiceFeatureType.MCP_TOOL, "lookup", "Look up a document",
+        "", ServiceFeatureType.MCP_TOOL, "lookup", "Look up a document",
     )
     assert (sent_feature.content, sent_feature.status, sent_feature.ctime, sent_feature.mtime) == (
         '{"name":"lookup"}', ServiceFeatureStatus.DISABLED, "feature-ctime", "feature-mtime",
     )
     assert (sent_interface.id, sent_interface.source, sent_interface.revision) == (
-        "interface-id", 1, "interface-revision",
+        "", 1, "interface-revision",
     )
     assert (sent_interface.ctime, sent_interface.mtime, sent_interface.namespace) == (
         "interface-ctime", "interface-mtime", "ns",
@@ -743,6 +743,61 @@ async def test_contract_report_sends_empty_lists_and_legacy_identity(runtime):
     assert (sent.name, sent.type, sent.namespace, sent.service) == ("mcp", "mcp", "ns", "mcp")
     assert len(sent.service_features) == 0 and len(sent.interfaces) == 0
     assert sent.id == "" and sent.content == "" and dict(sent.metadata) == {}
+
+
+@pytest.mark.asyncio
+async def test_contract_report_keeps_versions_isolated_when_copying_a_result(runtime):
+    stub, context, _ = runtime
+    provider = ProviderAPI(context)
+    first = ServiceContract(
+        "ns", "mcp", "mcp-streamable-http", "v1", 1000, "mcp",
+        revision="v1-revision", content="v1-content", id="v1-id",
+        service_features=[ServiceFeature(
+            ServiceFeatureType.MCP_TOOL, "lookup", id="v1-feature-id",
+        )],
+        interfaces=[InterfaceDescriptor(
+            "lookup", "POST", "/mcp", id="v1-interface-id",
+        )],
+    )
+    await provider.async_report_service_contract(first)
+    await provider.async_report_service_contract(replace(
+        first, version="v2", revision="v2-revision", content="v2-content",
+    ))
+    sent = [call[1] for call in stub.calls if call[0] == "ReportServiceContract"]
+    assert [(item.version, item.content, item.id) for item in sent] == [
+        ("v1", "v1-content", ""),
+        ("v2", "v2-content", ""),
+    ]
+    assert all(item.service_features[0].id == "" for item in sent)
+    assert all(item.interfaces[0].id == "" for item in sent)
+
+
+@pytest.mark.asyncio
+async def test_contract_query_result_can_be_reused_without_report_fields(runtime):
+    stub, context, _ = runtime
+    stub.contract = contract_pb2.ServiceContract(
+        namespace="ns", service="mcp", name="mcp", type="mcp",
+        protocol="mcp-streamable-http", version="v1",
+        revision="rev-1", content="content",
+        service_features=[contract_pb2.ServiceFeature(
+            type=ServiceFeatureType.MCP_TOOL, name="lookup",
+        )],
+        interfaces=[contract_pb2.InterfaceDescriptor(
+            name="lookup", method="POST", path="/mcp",
+        )],
+    )
+    result = await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest(
+        "ns", "mcp", "mcp-streamable-http", "v1", name="mcp", type="mcp",
+    ))
+    assert result.revision == "rev-1" and result.content == "content"
+
+    await ConsumerAPI(context).async_get_service_contract(result)
+
+    sent = [call[1] for call in stub.calls if call[0] == "GetServiceContract"][-1]
+    assert (sent.namespace, sent.service, sent.name, sent.type) == ("ns", "mcp", "mcp", "mcp")
+    assert (sent.protocol, sent.version) == ("mcp-streamable-http", "v1")
+    assert sent.id == "" and sent.revision == "" and sent.content == ""
+    assert len(sent.service_features) == 0 and len(sent.interfaces) == 0
 
 
 @pytest.mark.asyncio
