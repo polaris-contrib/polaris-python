@@ -49,6 +49,8 @@ class ErrorCode:
     ErrCodeMaxQueuingTimeInvalid = 1015
     # server返回的信息不合法
     ErrCodeDataNotChange = 1016
+    # 写入结果未知：服务端未应答，或同一实例仍有未落定的写入
+    ErrCodeUnknownResult = 1017
 
 
 class ServerCode:

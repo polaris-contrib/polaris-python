@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -1126,7 +1127,7 @@ async def test_cancelled_deregistration_keeps_lock_until_server_answers(provider
 
 
 @pytest.mark.asyncio
-async def test_unknown_registration_outcome_is_settled_before_deregistration(provider_runtime, monkeypatch):
+async def test_unknown_registration_keeps_later_writes_unknown_when_it_commits_last(provider_runtime, monkeypatch):
     provider, engine, stub = provider_runtime
     original_register = stub.RegisterInstance
     store = {}
@@ -1137,7 +1138,7 @@ async def test_unknown_registration_outcome_is_settled_before_deregistration(pro
     async def register(request, timeout=None, metadata=()):
         nonlocal attempts
         attempts += 1
-        if attempts == 1:
+        if attempts == 2:
             stub.record("register", request, metadata)
 
             async def commit():
@@ -1147,59 +1148,154 @@ async def test_unknown_registration_outcome_is_settled_before_deregistration(pro
             # The server took the write, but the client deadline expires first.
             pending.append(asyncio.create_task(commit()))
             raise SDKError(ErrorCode.ErrCodeNetworkError, "Polaris RegisterInstance failed: deadline exceeded")
-        # A later write is answered only after the earlier one has committed.
-        while pending:
-            await pending.pop(0)
         return await original_register(request, timeout, metadata)
 
     async def deregister(request, timeout=None, metadata=()):
         stub.record("deregister", request, metadata)
-        removed = store.pop(request.id.value, None)
-        code = ServerCode.ExecuteSuccess if removed is not None else ServerCode.NotFoundResource
-        return response_pb2.Response(code={"value": code})
+        store.pop(request.id.value, None)
+        return response_pb2.Response(code={"value": ServerCode.ExecuteSuccess})
 
     monkeypatch.setattr(stub, "RegisterInstance", register)
     monkeypatch.setattr(stub, "DeregisterInstance", deregister)
 
+    first = await provider.async_register(registration(version="v1"))
     with pytest.raises(SDKError) as raised:
-        await provider.async_register(registration(version="v1"))
+        await provider.async_register(registration(version="v2"))
     assert raised.value.err_code == ErrorCode.ErrCodeNetworkError
     assert raised.value.result_unknown is True
     assert "outcome unknown" in raised.value.msg
 
-    deregister_task = asyncio.create_task(provider.async_deregister(deregistration(instance_id="")))
-    await asyncio.sleep(0.2)
-    assert not deregister_task.done()
-    assert all(call[0] != "deregister" for call in stub.calls)
+    # The server answers the deregistration, but the earlier registration may still land.
+    with pytest.raises(SDKError) as raised:
+        await provider.async_deregister(
+            InstanceDeRegisterRequest("", "service-token", "", "", 0, first.instance_id))
+    assert raised.value.err_code == ErrorCode.ErrCodeUnknownResult
+    assert raised.value.result_unknown is True
 
     engine.loop.call_soon_threadsafe(commit_release.set)
-    await deregister_task
-    assert store == {}
-    assert [call[0] for call in stub.calls] == ["register", "register", "deregister"]
-    assert stub.calls[-1][1].id.value == "instance-id"
+    for commit in pending:
+        await _await_task(engine, commit)
+    # The stale registration committed last, so the instance is back.
+    assert store == {stub.instance_id: "v2"}
+
+    # A later overwrite is answered as well, but its final state stays unknown.
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register(registration(version="v3"))
+    assert raised.value.result_unknown is True
+    assert next(iter(engine.register_states._states.values())).request.version == "v3"
+
+    # Every ID an unsettled address reports stays unknown, with or without its state.
+    stub.instance_id = "v3-id"
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register(registration(version="v4"))
+    assert raised.value.result_unknown is True
+    with pytest.raises(SDKError) as raised:
+        await provider.async_deregister(InstanceDeRegisterRequest("", "service-token", "", "", 0, "v3-id"))
+    assert raised.value.result_unknown is True
+    with pytest.raises(SDKError) as raised:
+        await provider.async_deregister(deregistration(instance_id=""))
+    assert raised.value.result_unknown is True
+    with pytest.raises(SDKError) as raised:
+        await provider.async_deregister(InstanceDeRegisterRequest("", "service-token", "", "", 0, "v3-id"))
+    assert raised.value.result_unknown is True
 
 
 @pytest.mark.asyncio
-async def test_definitive_overwrite_settles_unknown_registration(provider_runtime, monkeypatch):
+async def test_unknown_deregistration_keeps_later_registration_unknown_when_it_commits_last(
+    provider_runtime, monkeypatch,
+):
     provider, engine, stub = provider_runtime
     original_register = stub.RegisterInstance
-    attempts = 0
+    store = {}
+    pending = []
+    commit_release = await _sdk_event(engine)
 
     async def register(request, timeout=None, metadata=()):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            stub.record("register", request, metadata)
-            raise SDKError(ErrorCode.ErrCodeNetworkError, "Polaris RegisterInstance failed: deadline exceeded")
+        store[stub.instance_id] = request.version.value
         return await original_register(request, timeout, metadata)
 
-    monkeypatch.setattr(stub, "RegisterInstance", register)
-    with pytest.raises(SDKError) as raised:
-        await provider.async_register(registration(version="v1"))
-    assert raised.value.result_unknown is True
-    assert len(engine.register_states._unsettled) == 1
+    async def deregister(request, timeout=None, metadata=()):
+        stub.record("deregister", request, metadata)
+        if not pending:
+            async def commit():
+                await commit_release.wait()
+                store.pop(request.id.value, None)
 
-    assert (await provider.async_register(registration(version="v2"))).instance_id == "instance-id"
-    assert engine.register_states._unsettled == {}
-    await provider.async_deregister(deregistration(instance_id=""))
-    assert [call[0] for call in stub.calls] == ["register", "register", "deregister"]
+            # The server queued the delete, but the client deadline expires first.
+            pending.append(asyncio.create_task(commit()))
+            raise SDKError(ErrorCode.ErrCodeNetworkError, "Polaris DeregisterInstance failed: deadline exceeded")
+        return response_pb2.Response(code={"value": ServerCode.ExecuteSuccess})
+
+    monkeypatch.setattr(stub, "RegisterInstance", register)
+    monkeypatch.setattr(stub, "DeregisterInstance", deregister)
+
+    await provider.async_register(registration(version="v1"))
+    with pytest.raises(SDKError) as raised:
+        await provider.async_deregister(deregistration())
+    assert raised.value.err_code == ErrorCode.ErrCodeNetworkError
+    assert raised.value.result_unknown is True
+
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register(registration(version="v2"))
+    assert raised.value.err_code == ErrorCode.ErrCodeUnknownResult
+    assert raised.value.result_unknown is True
+
+    engine.loop.call_soon_threadsafe(commit_release.set)
+    for commit in pending:
+        await _await_task(engine, commit)
+    # The stale delete committed last and removed the re-registered instance.
+    assert store == {}
+
+
+@pytest.mark.asyncio
+async def test_explicit_unknown_id_deregistration_is_not_redirected_to_address_instance(provider_runtime, monkeypatch):
+    provider, engine, stub = provider_runtime
+    await provider.async_register(registration(version="v1"))
+    stub.register_error = SDKError(ErrorCode.ErrCodeNetworkError, "Polaris RegisterInstance failed: deadline exceeded")
+    stub.register_error_version = "v2"
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register(registration(version="v2"))
+    assert raised.value.result_unknown is True
+
+    # An explicit ID that does not belong to this address stays the delete target.
+    await provider.async_deregister(InstanceDeRegisterRequest(
+        "svc", "service-token", "ns", "127.0.0.1", 8080, "unknown-id"))
+    assert stub.calls[-1][0] == "deregister"
+    assert stub.calls[-1][1].id.value == "unknown-id"
+
+
+@pytest.mark.asyncio
+async def test_deregister_task_uses_request_snapshot(provider_runtime):
+    provider, engine, stub = provider_runtime
+    stub.instance_id = "a-id"
+    await provider.async_register(registration(version="v1"))
+    stub.instance_id = "b-id"
+    await provider.async_register(InstanceRegisterRequest(
+        "svc", "service-token", "ns", "127.0.0.1", 8081, version="v1"))
+
+    release = await _sdk_event(engine)
+    stub.register_release = release
+    stub.register_block_port = 8080
+    stub.register_started.clear()
+    stub.instance_id = "a2-id"
+    update = asyncio.create_task(provider.async_register(registration(version="v2")))
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+
+    request = InstanceDeRegisterRequest("", "service-token", "", "", 0, "a-id")
+    deregister_task = asyncio.create_task(provider.async_deregister(request))
+    await asyncio.sleep(0.2)
+    deregister_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await deregister_task
+    # The caller reuses the request object while the task is queued on the lock.
+    request.instance_id = "b-id"
+    engine.loop.call_soon_threadsafe(release.set)
+    await update
+    deadline = time.monotonic() + 2
+    while not any(call[0] == "deregister" for call in stub.calls):
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.1)
+    deregisters = [call[1] for call in stub.calls if call[0] == "deregister"]
+    assert len(deregisters) == 1
+    assert deregisters[0].id.value == "a2-id"

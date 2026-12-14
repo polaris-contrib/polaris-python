@@ -73,7 +73,8 @@ class RegisterStateManager:
         self._min_register_interval = min_register_interval / 1000
         self._states: dict[InstanceKey, RegisterState] = {}
         self._locks: WeakValueDictionary[InstanceKey, asyncio.Lock] = WeakValueDictionary()
-        self._unsettled: dict[InstanceKey, InstanceRegisterRequest] = {}
+        self._unsettled: set[InstanceKey] = set()
+        self._unsettled_ids: set[str] = set()
         self._closed = False
 
     def _key_for(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> InstanceKey:
@@ -96,20 +97,36 @@ class RegisterStateManager:
             self._locks[key] = lock
         return lock
 
-    def mark_unsettled(self, request: InstanceRegisterRequest) -> None:
-        """Remember a registration the server may still commit after its RPC gave up."""
-        if not self._closed:
-            self._unsettled[_instance_key(request)] = request
+    def mark_unsettled(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> None:
+        """Remember that a write for this instance may still commit on the server.
 
-    def settle(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> None:
-        """Forget an unsettled registration once the server answered a later write."""
-        self._unsettled.pop(_instance_key(request), None)
+        Nothing settles it later: the server batches writes to arbitrary workers and
+        keeps registrations and deletions in separate queues, so no later response
+        proves an earlier write has landed.
+        """
+        if self._closed:
+            return
+        key = _instance_key(request)
+        if key[2] and key[3]:
+            self._unsettled.add(key)
+        if request.instance_id:
+            self._unsettled_ids.add(request.instance_id)
+        state = self._states.get(key)
+        if state is not None:
+            self._unsettled_ids.update(state.instance_ids)
 
-    def unsettled(
-        self, request: InstanceRegisterRequest | InstanceDeRegisterRequest,
-    ) -> InstanceRegisterRequest | None:
-        """Return the registration that may still commit for this instance address."""
-        return self._unsettled.get(self._key_for(request))
+    def is_unsettled(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> bool:
+        """Report whether an earlier write for this instance may still commit."""
+        key = _instance_key(request)
+        if isinstance(request, InstanceRegisterRequest):
+            return key in self._unsettled
+        if not request.instance_id:
+            return key in self._unsettled
+        # An explicit ID wins unless it is known to belong to this address.
+        if request.instance_id in self._unsettled_ids:
+            return True
+        state = self._states.get(key)
+        return state is not None and request.instance_id in state.instance_ids and key in self._unsettled
 
     async def put(self, request: InstanceRegisterRequest) -> None:
         """Replace a managed instance's snapshot and resume heartbeats if requested."""
@@ -125,6 +142,9 @@ class RegisterStateManager:
         # ID-only deregistration must find the address lock even when no heartbeat
         # task exists, so every committed registration keeps its snapshot and IDs.
         self._states[key] = state
+        if key in self._unsettled:
+            # Keep the IDs of an unsettled address unsettled after its state is forgotten.
+            self._unsettled_ids.update(state.instance_ids)
         try:
             if previous is not None:
                 await self._cancel([previous])
@@ -162,6 +182,7 @@ class RegisterStateManager:
         states = list(self._states.values())
         self._states.clear()
         self._unsettled.clear()
+        self._unsettled_ids.clear()
         await self._cancel(states)
 
     @staticmethod
@@ -248,9 +269,10 @@ class RegisterStateManager:
                 logger.warning("instance re-registration failed for %s: %s",
                                _instance_key(state.request), error)
                 return
-            self.settle(state.request)
             state.request.instance_id = response.instance_id
             state.instance_ids.add(response.instance_id)
+            if _instance_key(state.request) in self._unsettled:
+                self._unsettled_ids.add(response.instance_id)
             state.heartbeat_fail_count = 0
             state.re_register_count = 0
             base_logger.info(

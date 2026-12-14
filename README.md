@@ -101,9 +101,12 @@ until the server answers.
 When the RPC ends without a server response, the outcome is unknown and the call
 raises `SDKError` with `result_unknown=True`; the address stays marked as
 unsettled.
-A later deregistration of that address first re-sends the registration to obtain a
-definitive answer and then removes the instance. If that cannot be settled either,
-deregistration raises `result_unknown=True` after the attempt.
+The instance stays unsettled for the lifetime of the context: the server may commit
+that write after any later one, and no later response proves it has landed.
+Later registrations and deregistrations for the same instance still run under the
+lock, but they raise `result_unknown=True` as well, even when the server answers.
+An explicit instance ID that does not belong to the address is never replaced by
+the instance registered at that address.
 
 ## Consumer
 

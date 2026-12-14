@@ -94,8 +94,11 @@ response = provider.register_instance(InstanceRegisterRequest(
 事件循环上执行并持有锁，直到服务端应答。
 RPC 结束时服务端仍未应答，则结果未知，调用抛出 `result_unknown=True` 的
 `SDKError`，该地址保持"未落定"标记。
-之后对该地址的反注册会先补发一次注册以取得确定应答，再删除实例；仍无法落定时，
-反注册在尝试后抛出 `result_unknown=True`。
+该实例在 context 生命周期内保持"未落定"：服务端可能在这笔写入之后的任何时刻才提交它，
+后续任何应答都无法证明它已经落库。
+之后同一实例的注册和反注册仍按地址持锁执行，但即使服务端应答，结果也抛出
+`result_unknown=True`。
+显式指定、且不属于该地址的实例 ID 不会被替换成该地址上已注册的实例。
 
 ## Consumer
 

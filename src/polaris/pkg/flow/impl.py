@@ -82,6 +82,14 @@ def _unknown_outcome(error: Exception, operation: str) -> Exception:
                                     "the server may still commit it", result_unknown=True)
 
 
+def _unsettled_outcome(error: SDKError | None, operation: str) -> SDKError:
+    """State that an earlier write for this instance may commit after this one."""
+    note = f"{operation} outcome unknown: an earlier write for this instance may still commit"
+    if error is None:
+        return SDKError(ErrorCode.ErrCodeUnknownResult, note, result_unknown=True)
+    return SDKError(error.err_code, f"{error.msg}; {note}", error.server_code, result_unknown=True)
+
+
 # 保存服务上一次的检测周期的map
 keyLastCircuitBreakCheckTimes = "lastCircuitBreakCheckTimes"
 # 保存健康探测上一次周期的map
@@ -694,18 +702,22 @@ class Engine(BaseEngine):
     async def _locked_register(self, req: InstanceRegisterRequest,
                                snapshot: InstanceRegisterRequest) -> InstanceRegisterResponse:
         async with self.register_states.operation_lock(snapshot):
+            unsettled = self.register_states.is_unsettled(snapshot)
             try:
                 response = await self._do_register(snapshot)
             except Exception as error:
                 if server_answered(error):
+                    if unsettled and isinstance(error, SDKError):
+                        raise _unsettled_outcome(error, "instance registration")
                     raise
                 self.register_states.mark_unsettled(snapshot)
                 raise _unknown_outcome(error, "instance registration")
             if self._destroyed:
                 raise SDKError(ErrorCode.ErrCodeInvalidStateError, "SDK engine has been destroyed")
-            self.register_states.settle(snapshot)
             req.instance_id = snapshot.instance_id = response.instance_id
             await self.register_states.put(snapshot)
+            if unsettled:
+                raise _unsettled_outcome(None, "instance registration")
             return response
 
     def sync_deregister(self, req: InstanceDeRegisterRequest) -> None:
@@ -718,33 +730,34 @@ class Engine(BaseEngine):
 
     async def _async_deregister(self, req: InstanceDeRegisterRequest) -> None:
         # The write owns the address lock until the server answers, as for registration.
-        write = asyncio.create_task(self._locked_deregister(req))
+        # The caller's request may be reused while the task waits for the lock.
+        write = asyncio.create_task(self._locked_deregister(copy.deepcopy(req)))
         try:
             return await asyncio.shield(write)
         except asyncio.CancelledError:
             write.add_done_callback(self._log_detached_write)
             raise
 
-    async def _locked_deregister(self, req: InstanceDeRegisterRequest) -> None:
-        async with self.register_states.operation_lock(req):
-            state = await self.register_states.stop(req)
-            outgoing = copy.deepcopy(req)
+    async def _locked_deregister(self, snapshot: InstanceDeRegisterRequest) -> None:
+        async with self.register_states.operation_lock(snapshot):
+            unsettled = self.register_states.is_unsettled(snapshot)
+            state = await self.register_states.stop(snapshot)
+            outgoing = copy.deepcopy(snapshot)
             if state is not None:
                 outgoing.instance_id = state.request.instance_id
-            unknown = None
-            pending = self.register_states.unsettled(req)
-            if pending is not None:
-                unknown = await self._settle_registration(pending, outgoing)
             try:
                 await self.svc_connector.deregister_instance(outgoing)
             except Exception as error:
                 if server_answered(error):
+                    if unsettled and isinstance(error, SDKError):
+                        raise _unsettled_outcome(error, "instance deregistration")
                     raise
+                self.register_states.mark_unsettled(outgoing)
                 raise _unknown_outcome(error, "instance deregistration")
-            if unknown is not None:
-                raise unknown
             if state is not None:
                 self.register_states.forget(state)
+            if unsettled:
+                raise _unsettled_outcome(None, "instance deregistration")
             event_center = self.global_ctx.core_map.get(ContextKeyEventCenter)
             if event_center is not None:
                 event_center.publish(now_event(
@@ -753,25 +766,6 @@ class Engine(BaseEngine):
                     namespace=outgoing.namespace, service=outgoing.service,
                     instance_id=outgoing.instance_id, host=outgoing.host, port=outgoing.port,
                 ))
-
-    async def _settle_registration(self, pending: InstanceRegisterRequest,
-                                   outgoing: InstanceDeRegisterRequest) -> Exception | None:
-        """Get a definitive answer for a registration that may still commit.
-
-        The server handles writes for one address in order, so re-sending the
-        snapshot settles the earlier attempt before the instance is removed.
-        Returns the error to raise after deregistration when it stays unknown.
-        """
-        try:
-            response = await self._do_register(pending)
-        except Exception as error:
-            if server_answered(error):
-                self.register_states.settle(pending)
-                return None
-            return _unknown_outcome(error, "instance registration")
-        self.register_states.settle(pending)
-        outgoing.instance_id = response.instance_id
-        return None
 
     def _log_detached_write(self, task: asyncio.Task) -> None:
         """Report a write that finished after its caller stopped waiting."""
