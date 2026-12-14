@@ -42,8 +42,9 @@ metadata = {
 注册协议支持 `mcp-streamable-http` 和 `mcp-sse`，默认路径分别为
 `/mcp` 和 `/sse`。`Instance.version` 表示 MCP Server 版本。
 
-服务契约使用 `ServiceContract` 上报、`GetServiceContractRequest` 查询。契约身份由
-`namespace`、`service`、`name`、`type`、`protocol` 和 `version` 共同确定：
+服务契约使用 `ServiceContract` 上报、`GetServiceContractRequest` 查询。服务端按
+`namespace`、`service`、有效 `type`、`protocol` 和 `version` 定位契约。有效 `type`
+优先取非空的 `type`，为空时取 `name`。两个字段均为空时，SDK 默认取 `service`。
 
 ```python
 from polaris.pkg.model.contract import (
@@ -92,13 +93,8 @@ request = GetServiceContractRequest(
 result = consumer.get_service_contract(request)
 ```
 
-`name` 缺省时取 `service`，`type` 缺省时取 `name`；因此旧调用
-`GetServiceContractRequest("default", "svc")` 仍按 `name=type="svc"` 查询。MCP
-契约按约定使用 `name="mcp"`、`type="mcp"`，与 Go MCP 扩展一致。
-
-服务端按有效 `type` 定位契约：`type` 非空时使用 `type`，只有 `type` 为空时才取
-`name`。固定 namespace、service、protocol 和 version 后，仅修改 `name` 不会得到
-另一份契约。
+旧调用 `GetServiceContractRequest("default", "svc")` 仍按 `name=type="svc"` 查询。
+MCP 契约按约定使用 `name="mcp"`、`type="mcp"`，与 Go MCP 扩展一致。
 
 查询只发送身份字段；`timeout` 是本地 RPC 毫秒预算。上报会传递 name/type、
 namespace/service、protocol/version、revision、content、metadata、service_features

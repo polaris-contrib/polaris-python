@@ -71,6 +71,7 @@ class FakeProviderStub:
         self.register_started = threading.Event()
         self.heartbeat_started = threading.Event()
         self.heartbeat_cancelled = threading.Event()
+        self.heartbeat_cancel_release = None
         self.block_heartbeat = False
         self.block_register = False
         self.register_block_port = None
@@ -104,6 +105,8 @@ class FakeProviderStub:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 self.heartbeat_cancelled.set()
+                if self.heartbeat_cancel_release is not None:
+                    await self.heartbeat_cancel_release.wait()
                 raise
         return response_pb2.Response(code={"value": self.heartbeat_code})
 
@@ -179,7 +182,7 @@ def test_sync_automatic_registration_uses_default_ttl_and_headers(provider_runti
     assert getattr(provider, method)(request).instance_id == "instance-id"
     assert request.ttl == 5
     assert request.auto_heartbeat is True
-    assert stub.calls[0][2]["async-regis"] == "true"
+    assert "async-regis" not in stub.calls[0][2]
     assert stub.calls[0][1].health_check.heartbeat.ttl.value == 5
     assert stub.calls[0][1].health_check.type == service_pb2.HealthCheck.HEARTBEAT
     assert len(engine.register_states._states) == 1
@@ -333,6 +336,9 @@ def test_failed_deregistration_still_stops_automatic_heartbeats(provider_runtime
         provider.deregister(deregistration())
     assert raised.value.server_code == 500000
     assert state.heartbeat_task.cancelled()
+    assert next(iter(engine.register_states._states.values())).heartbeat_task is None
+    stub.deregister_code = ServerCode.ExecuteSuccess
+    provider.deregister(InstanceDeRegisterRequest("", "service-token", "", "", 0, "instance-id"))
     assert engine.register_states._states == {}
 
 
@@ -402,7 +408,6 @@ class FakeLifecycleRPC:
         self.register_error = None
         self.heartbeats = []
         self.registrations = []
-        self.wait_for_write = []
         self.register_started = asyncio.Event()
         self.register_release = None
 
@@ -411,9 +416,8 @@ class FakeLifecycleRPC:
         if self.error:
             raise self.error
 
-    async def register(self, request, wait_for_write=False):
+    async def register(self, request):
         self.registrations.append(copy.deepcopy(request))
-        self.wait_for_write.append(wait_for_write)
         self.register_started.set()
         if self.register_release is not None:
             await self.register_release.wait()
@@ -445,7 +449,6 @@ async def test_two_not_found_heartbeats_trigger_reregistration(lifecycle):
     await manager._heartbeat_once(state)
     await state.re_register_task
     assert len(rpc.registrations) == 1
-    assert rpc.wait_for_write == [True]
     assert state.request.instance_id == "replacement-id"
     assert state.heartbeat_fail_count == state.re_register_count == 0
     rpc.error = None
@@ -481,7 +484,9 @@ async def test_removing_one_instance_keeps_other_heartbeats(lifecycle):
     other = InstanceRegisterRequest("svc", "service-token", "ns", "127.0.0.1", 8081,
                                     ttl=5, auto_heartbeat=True, instance_id="other-id")
     await manager.put(other)
-    await manager.remove(deregistration(instance_id="original-id"))
+    stopped = await manager.stop(deregistration(instance_id="original-id"))
+    assert stopped is not None
+    manager.forget(stopped)
     assert state.heartbeat_task.cancelled()
     remaining = next(iter(manager._states.values()))
     assert remaining.request.port == 8081
@@ -491,7 +496,7 @@ async def test_removing_one_instance_keeps_other_heartbeats(lifecycle):
 @pytest.mark.asyncio
 async def test_unknown_id_does_not_stop_instance_at_same_address(lifecycle):
     manager, state, rpc = lifecycle
-    await manager.remove(deregistration(instance_id="unknown-id"))
+    assert await manager.stop(deregistration(instance_id="unknown-id")) is None
     assert len(manager._states) == 1
     assert not state.heartbeat_task.done()
 
@@ -608,7 +613,7 @@ async def test_deregister_cancels_delayed_reregister(lifecycle):
     await manager._heartbeat_once(state)
     await manager._heartbeat_once(state)
     task = state.re_register_task
-    await manager.remove(deregistration(instance_id="original-id"))
+    assert await manager.stop(deregistration(instance_id="original-id")) is not None
     assert task.cancelled()
     assert state.heartbeat_task.cancelled()
     assert rpc.registrations == []
@@ -822,14 +827,115 @@ async def test_operation_locks_are_not_shared_between_managers():
         await second.close()
 
 
+@pytest.mark.parametrize("follow_up", ["overwrite", "deregister"])
 @pytest.mark.asyncio
-async def test_replacing_registration_waits_for_server_write(provider_runtime):
+async def test_first_registration_commits_before_follow_up(provider_runtime, monkeypatch, follow_up):
     provider, engine, stub = provider_runtime
-    await provider.async_register_instance(registration(ttl=5, version="v1"))
-    await provider.async_register_instance(registration(ttl=5, version="v2"))
-    calls = [call for call in stub.calls if call[0] == "register"]
-    assert calls[0][2]["async-regis"] == "true"
-    assert "async-regis" not in calls[1][2]
+    original_register = stub.RegisterInstance
+
+    async def run():
+        first_queued = asyncio.Event()
+        release_first = asyncio.Event()
+        follow_up_entered = asyncio.Event()
+        store = {}
+        pending = []
+
+        async def register(request, timeout=None, metadata=()):
+            version = request.version.value
+            if version == "v1":
+                async def commit():
+                    first_queued.set()
+                    await release_first.wait()
+                    store[stub.instance_id] = (version, dict(request.metadata))
+
+                pending.append(asyncio.create_task(commit()))
+                if "async-regis" not in dict(metadata):
+                    await pending[0]
+            else:
+                store[stub.instance_id] = (version, dict(request.metadata))
+                follow_up_entered.set()
+            return await original_register(request, timeout, metadata)
+
+        async def deregister(request, timeout=None, metadata=()):
+            removed = store.pop(request.id.value, None)
+            follow_up_entered.set()
+            code = ServerCode.ExecuteSuccess if removed is not None else ServerCode.NotFoundResource
+            return response_pb2.Response(code={"value": code})
+
+        async def register_then_follow_up():
+            first = await provider.async_register_instance(registration(version="v1", metadata={"release": "v1"}))
+            if follow_up == "overwrite":
+                await provider.async_register_instance(registration(version="v2", metadata={"release": "v2"}))
+            else:
+                await provider.async_deregister(InstanceDeRegisterRequest("", "service-token", "", "", 0,
+                                                                          first.instance_id))
+
+        monkeypatch.setattr(stub, "RegisterInstance", register)
+        monkeypatch.setattr(stub, "DeregisterInstance", deregister)
+        workflow = asyncio.create_task(register_then_follow_up())
+        try:
+            await asyncio.wait_for(first_queued.wait(), 1)
+            if stub.register_started.is_set():
+                await asyncio.wait_for(follow_up_entered.wait(), 1)
+        finally:
+            release_first.set()
+            await asyncio.gather(workflow, *pending)
+        expected = {stub.instance_id: ("v2", {"release": "v2"})} if follow_up == "overwrite" else {}
+        assert store == expected
+        assert all("async-regis" not in call[2] for call in stub.calls if call[0] == "register")
+
+    await engine._run_async(run())
+
+
+@pytest.mark.asyncio
+async def test_id_only_deregister_waits_for_snapshot_replacement(provider_runtime):
+    provider, engine, stub = provider_runtime
+    stub.block_heartbeat = True
+    first = await provider.async_register_instance(registration(ttl=1, version="v1"))
+    previous = next(iter(engine.register_states._states.values()))
+    assert await asyncio.to_thread(stub.heartbeat_started.wait, 2)
+
+    async def replace_then_deregister():
+        stub.heartbeat_cancel_release = asyncio.Event()
+        stub.instance_id = "current-id"
+        update = asyncio.create_task(provider.async_register_instance(registration(ttl=5, version="v2")))
+        deregister = None
+        try:
+            assert await asyncio.to_thread(stub.heartbeat_cancelled.wait, 2)
+            deregister = asyncio.create_task(provider.async_deregister(
+                InstanceDeRegisterRequest("", "service-token", "", "", 0, first.instance_id),
+            ))
+            await asyncio.sleep(0)
+            assert not deregister.done()
+            assert all(call[0] != "deregister" for call in stub.calls)
+        finally:
+            stub.heartbeat_cancel_release.set()
+            await update
+            if deregister is not None:
+                await deregister
+
+    await engine._run_async(replace_then_deregister())
+    assert previous.heartbeat_task.cancelled()
+    assert engine.register_states._states == {}
+    assert stub.calls[-1][0] == "deregister"
+    assert stub.calls[-1][1].id.value == "current-id"
+
+
+@pytest.mark.asyncio
+async def test_legacy_connector_register_signature_supports_background_recovery(provider_runtime, monkeypatch):
+    provider, engine, stub = provider_runtime
+    register = engine.svc_connector.register_instance
+
+    async def legacy_register(request):
+        return await register(request)
+
+    monkeypatch.setattr(engine.svc_connector, "register_instance", legacy_register)
+    await provider.async_register_instance(registration())
+    state = next(iter(engine.register_states._states.values()))
+    await _arm_background_reregister(engine, state, stub)
+    await state.re_register_task
+
+    assert [call[0] for call in stub.calls].count("register") == 2
 
 
 @pytest.mark.asyncio
@@ -844,15 +950,17 @@ async def test_background_reregistration_waits_for_server_write(provider_runtime
 
 
 @pytest.mark.asyncio
-async def test_non_heartbeat_overwrite_discards_previous_snapshot(provider_runtime):
+async def test_non_heartbeat_overwrite_stops_previous_schedule(provider_runtime):
     provider, engine, stub = provider_runtime
     await provider.async_register_instance(registration(ttl=5, version="v1"))
     state = next(iter(engine.register_states._states.values()))
 
     assert (await provider.async_register(registration(ttl=5, version="v2"))).instance_id == "instance-id"
 
-    assert engine.register_states._states == {}
     assert state.heartbeat_task.cancelled()
+    current = next(iter(engine.register_states._states.values()))
+    assert current.request.version == "v2"
+    assert current.heartbeat_task is None and current.re_register_task is None
     last = [call for call in stub.calls if call[0] == "register"][-1]
     assert "async-regis" not in last[2]
 
@@ -861,7 +969,7 @@ async def test_non_heartbeat_overwrite_discards_previous_snapshot(provider_runti
 async def test_register_lock_uses_address_not_stale_instance_id():
     manager = RegisterStateManager(None, None, 30000)
     try:
-        await manager.put(registration(ttl=5, instance_id="stale-id"))
+        await manager.put(registration(ttl=5, auto_heartbeat=True, instance_id="stale-id"))
         moved = registration(ttl=5, instance_id="stale-id")
         moved.port = 8081
         assert manager.operation_lock(moved) is manager.operation_lock(
@@ -872,8 +980,9 @@ async def test_register_lock_uses_address_not_stale_instance_id():
         await manager.close()
 
 
+@pytest.mark.parametrize("auto_heartbeat", [True, False])
 @pytest.mark.asyncio
-async def test_overwrite_after_recovery_keeps_original_id_deregistration(provider_runtime):
+async def test_overwrite_after_recovery_keeps_original_id_deregistration(provider_runtime, auto_heartbeat):
     provider, engine, stub = provider_runtime
     await provider.async_register_instance(registration())
     state = next(iter(engine.register_states._states.values()))
@@ -889,10 +998,11 @@ async def test_overwrite_after_recovery_keeps_original_id_deregistration(provide
     await engine._run_async(recover())
     stub.heartbeat_code = ServerCode.ExecuteSuccess
     stub.instance_id = "explicit-id"
-    await provider.async_register_instance(registration(version="v2"))
+    await provider.async_register(registration(version="v2", auto_heartbeat=auto_heartbeat))
     current = next(iter(engine.register_states._states.values()))
     assert current.request.instance_id == "explicit-id"
     assert {"instance-id", "replacement-id", "explicit-id"} <= current.instance_ids
+    assert (current.heartbeat_task is not None) == auto_heartbeat
 
     await provider.async_deregister(
         InstanceDeRegisterRequest("", "service-token", "", "", 0, "instance-id"),

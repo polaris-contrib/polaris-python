@@ -74,7 +74,7 @@ OFFLINE_RUNNER = textwrap.dedent("""\
 
         async def RegisterInstance(self, request, timeout=None, metadata=()):
             self.record("register", request, metadata)
-            assert dict(metadata)["async-regis"] == "true"
+            assert "async-regis" not in dict(metadata)
             assert request.host.value == "127.0.0.1"
             assert request.health_check.heartbeat.ttl.value == 1
             return response_pb2.Response(code={"value": 200000},

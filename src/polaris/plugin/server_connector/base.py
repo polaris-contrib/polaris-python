@@ -37,9 +37,7 @@ class BaseServerConnector(ABC):
     """
 
     @abstractmethod
-    async def register_instance(
-        self, request: InstanceRegisterRequest, *, wait_for_write: bool = False,
-    ) -> InstanceRegisterResponse:
+    async def register_instance(self, request: InstanceRegisterRequest) -> InstanceRegisterResponse:
         pass
 
     """

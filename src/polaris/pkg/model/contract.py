@@ -75,7 +75,10 @@ class InterfaceDescriptor:
 
 @dataclass
 class GetServiceContractRequest:
-    """Identify a service contract by namespace, service, name, type, protocol and version."""
+    """Look up a contract by namespace, service, effective type, protocol and version.
+
+    The effective type is the first non-empty value among type, name and service.
+    """
 
     namespace: str
     service: str

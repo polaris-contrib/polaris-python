@@ -199,15 +199,11 @@ class GrpcConnector(BaseServerConnector):
         connection._addresses = addresses
         return connection
 
-    async def register_instance(
-        self, request: InstanceRegisterRequest, *, wait_for_write: bool = False,
-    ) -> InstanceRegisterResponse:
+    async def register_instance(self, request: InstanceRegisterRequest) -> InstanceRegisterResponse:
         connection = await self._connection()
         async with self._request_slot():
-            response = await connection.register_instance(
-                register_request_to_proto(request), auto_heartbeat=request.auto_heartbeat,
-                wait_for_write=wait_for_write,
-            )
+            # Omit async-regis so the server waits for the batched write.
+            response = await connection.register_instance(register_request_to_proto(request))
         ensure_response(response, (ServerCode.ExecuteSuccess, ServerCode.ExistedResource))
         instance_id = response.instance.id.value if response.HasField("instance") else ""
         if self.logger is not None:

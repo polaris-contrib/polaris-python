@@ -666,10 +666,8 @@ class Engine(BaseEngine):
         """Asynchronously register through the same instance lifecycle flow."""
         return await self._run_async(self._async_register(req))
 
-    async def _do_register(
-        self, req: InstanceRegisterRequest, *, wait_for_write: bool = False,
-    ) -> InstanceRegisterResponse:
-        return await self.svc_connector.register_instance(req, wait_for_write=wait_for_write)
+    async def _do_register(self, req: InstanceRegisterRequest) -> InstanceRegisterResponse:
+        return await self.svc_connector.register_instance(req)
 
     async def _async_register(self, req: InstanceRegisterRequest) -> InstanceRegisterResponse:
         if req.auto_heartbeat and req.ttl is None:
@@ -677,17 +675,11 @@ class Engine(BaseEngine):
         req.validate()
         snapshot = copy.deepcopy(req)
         async with self.register_states.operation_lock(snapshot):
-            # A write that replaces a live snapshot must be committed before the
-            # lock is released; otherwise a queued batch write can land last.
-            replacing = self.register_states.contains(snapshot)
-            response = await self._do_register(snapshot, wait_for_write=replacing)
+            response = await self._do_register(snapshot)
             if self._destroyed:
                 raise SDKError(ErrorCode.ErrCodeInvalidStateError, "SDK engine has been destroyed")
             req.instance_id = snapshot.instance_id = response.instance_id
-            if snapshot.auto_heartbeat:
-                await self.register_states.put(snapshot)
-            elif replacing:
-                await self.register_states.discard(snapshot)
+            await self.register_states.put(snapshot)
             return response
 
     def sync_deregister(self, req: InstanceDeRegisterRequest) -> None:
@@ -700,11 +692,13 @@ class Engine(BaseEngine):
 
     async def _async_deregister(self, req: InstanceDeRegisterRequest) -> None:
         async with self.register_states.operation_lock(req):
-            state_request = await self.register_states.remove(req)
+            state = await self.register_states.stop(req)
             outgoing = copy.deepcopy(req)
-            if state_request is not None:
-                outgoing.instance_id = state_request.instance_id
+            if state is not None:
+                outgoing.instance_id = state.request.instance_id
             await self.svc_connector.deregister_instance(outgoing)
+            if state is not None:
+                self.register_states.forget(state)
             event_center = self.global_ctx.core_map.get(ContextKeyEventCenter)
             if event_center is not None:
                 event_center.publish(now_event(
