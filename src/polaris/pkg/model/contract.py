@@ -78,6 +78,8 @@ class GetServiceContractRequest:
     """Look up a contract by namespace, service, effective type, protocol and version.
 
     The effective type is the first non-empty value among type, name and service.
+    It is sent as both the wire name and type, because public Polaris servers key
+    contracts by name.
     """
 
     namespace: str

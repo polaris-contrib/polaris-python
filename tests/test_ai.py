@@ -55,12 +55,34 @@ class RegistryStub:
         self.calls = []
         self.instances = []
         self.service_status = ServiceStatus.NORMAL
-        self.contract = None
+        self.contracts = {}
+        self._contract = None
         self.contract_error = False
         self.skill_error = None
         self.download_parts = None
         self.skill_version = "v1"
         self.revision = 0
+
+    @property
+    def contract(self):
+        return self._contract
+
+    @contract.setter
+    def contract(self, contract):
+        self._contract = contract
+        self._store_contract(contract)
+
+    @staticmethod
+    def _contract_key(namespace, service, name, protocol, version):
+        """Identity the public server uses: namespace/service/type column/protocol/version."""
+        return namespace, service, name, protocol, version
+
+    def _store_contract(self, contract):
+        if contract is not None:
+            # The server stores the type column as type or name and returns it as both fields.
+            self.contracts[self._contract_key(contract.namespace, contract.service,
+                                              contract.type or contract.name,
+                                              contract.protocol, contract.version)] = contract
 
     def record(self, method, request, metadata):
         self.calls.append((method, request, metadata, threading.get_ident()))
@@ -103,12 +125,19 @@ class RegistryStub:
 
     async def ReportServiceContract(self, request, timeout=None, metadata=()):
         self.record("ReportServiceContract", request, metadata)
+        if self.contract_error:
+            return response_pb2.Response(code={"value": 500000})
         self.contract = request
-        return response_pb2.Response(code={"value": 500000 if self.contract_error else 200000})
+        return response_pb2.Response(code={"value": 200000})
 
     async def GetServiceContract(self, request, timeout=None, metadata=()):
         self.record("GetServiceContract", request, metadata)
-        return response_pb2.Response(code={"value": 200000}, serviceContract=self.contract)
+        # The public server matches the stored type column against req.name only.
+        contract = self.contracts.get(self._contract_key(
+            request.namespace, request.service, request.name, request.protocol, request.version))
+        if contract is None:
+            return response_pb2.Response(code={"value": 400202}, info={"value": "not found"})
+        return response_pb2.Response(code={"value": 200000}, serviceContract=contract)
 
     def _skill_check(self):
         if self.skill_error:
@@ -594,7 +623,8 @@ async def test_contract_sync_and_async_conversion(runtime):
     request = ServiceContract("ns", "mcp", protocol="mcp-streamable-http", version="v1",
                                service_features=[ServiceFeature(ServiceFeatureType.MCP_TOOL, "lookup")])
     await ProviderAPI(context).async_report_service_contract(request)
-    result = await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest("ns", "mcp"))
+    result = await ConsumerAPI(context).async_get_service_contract(
+        GetServiceContractRequest("ns", "mcp", "mcp-streamable-http", "v1"))
     assert result.service_features[0].name == "lookup"
     assert result.protocol == "mcp-streamable-http"
 
@@ -602,7 +632,10 @@ async def test_contract_sync_and_async_conversion(runtime):
 @pytest.mark.asyncio
 async def test_contract_query_keeps_legacy_positional_defaults(runtime):
     stub, context, _ = runtime
-    stub.contract = contract_pb2.ServiceContract(namespace="ns", service="mcp", name="mcp", type="mcp")
+    stub.contract = contract_pb2.ServiceContract(
+        namespace="ns", service="mcp", name="mcp", type="mcp",
+        protocol="mcp-streamable-http", version="v1",
+    )
     request = GetServiceContractRequest("ns", "mcp", "mcp-streamable-http", "v1", 1000)
     await ConsumerAPI(context).async_get_service_contract(request)
     sent = next(call[1] for call in stub.calls if call[0] == "GetServiceContract")
@@ -614,21 +647,58 @@ async def test_contract_query_keeps_legacy_positional_defaults(runtime):
 @pytest.mark.asyncio
 async def test_contract_query_sends_explicit_name_and_type(runtime):
     stub, context, _ = runtime
-    stub.contract = contract_pb2.ServiceContract(
-        namespace="ns", service="shared-service", name="mcp", type="mcp",
-    )
     identities = [
         ("mcp", "mcp", "mcp-sse", "v1"),
         ("mcp", "mcp", "mcp-streamable-http", "v2"),
         ("inventory", "inventory", "http", "v3"),
     ]
     for name, contract_type, protocol, version in identities:
+        stub.contract = contract_pb2.ServiceContract(
+            namespace="ns", service="shared-service", name=name, type=contract_type,
+            protocol=protocol, version=version,
+        )
         await ConsumerAPI(context).async_get_service_contract(GetServiceContractRequest(
             "ns", "shared-service", protocol=protocol, version=version, name=name, type=contract_type,
         ))
     sent = [call[1] for call in stub.calls if call[0] == "GetServiceContract"]
     assert [(item.name, item.type, item.protocol, item.version) for item in sent] == identities
     assert all(item.namespace == "ns" and item.service == "shared-service" for item in sent)
+
+
+@pytest.mark.asyncio
+async def test_contract_lookup_matches_effective_type_on_name_only_server(runtime):
+    stub, context, _ = runtime
+    provider, consumer = ProviderAPI(context), ConsumerAPI(context)
+    for name, feature in (("mcp", "lookup"), ("catalog", "browse")):
+        await provider.async_report_service_contract(ServiceContract(
+            "ns", "catalog", "mcp-streamable-http", "v1", name=name, type=name,
+            service_features=[ServiceFeature(ServiceFeatureType.MCP_TOOL, feature)],
+        ))
+    # A type-only lookup must not fall back to the service name as the wire name.
+    result = await consumer.async_get_service_contract(GetServiceContractRequest(
+        "ns", "catalog", "mcp-streamable-http", "v1", type="mcp",
+    ))
+    assert result.name == result.type == "mcp"
+    assert [item.name for item in result.service_features] == ["lookup"]
+
+    # service != name != type: report and lookup share the effective type on the wire.
+    await provider.async_report_service_contract(ServiceContract(
+        "ns", "catalog", "http", "v2", name="inventory", type="openapi",
+        service_features=[ServiceFeature(ServiceFeatureType.MCP_TOOL, "stock")],
+    ))
+    result = await consumer.async_get_service_contract(GetServiceContractRequest(
+        "ns", "catalog", "http", "v2", name="inventory", type="openapi",
+    ))
+    assert [item.name for item in result.service_features] == ["stock"]
+    with pytest.raises(SDKError) as raised:
+        await consumer.async_get_service_contract(GetServiceContractRequest(
+            "ns", "catalog", "http", "v2", name="inventory",
+        ))
+    assert raised.value.server_code == 400202
+    reports = [call[1] for call in stub.calls if call[0] == "ReportServiceContract"]
+    assert [(item.name, item.type, item.service) for item in reports] == [
+        ("mcp", "mcp", "catalog"), ("catalog", "catalog", "catalog"), ("openapi", "openapi", "catalog"),
+    ]
 
 
 @pytest.mark.asyncio

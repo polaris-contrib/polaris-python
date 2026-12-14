@@ -88,6 +88,15 @@ response = provider.register_instance(InstanceRegisterRequest(
 反注册前停止心跳任务。
 销毁 context 不会隐式反注册实例。
 
+注册和反注册按实例地址持锁，直到服务端应答。每次注册成功都会保留地址和实例 ID，
+因此只带实例 ID 的反注册会排在同一地址尚未完成的覆盖注册之后。
+取消 `async_` 调用或 `asyncio.wait_for` 超时，只停止调用方等待：写入继续在 SDK
+事件循环上执行并持有锁，直到服务端应答。
+RPC 结束时服务端仍未应答，则结果未知，调用抛出 `result_unknown=True` 的
+`SDKError`，该地址保持"未落定"标记。
+之后对该地址的反注册会先补发一次注册以取得确定应答，再删除实例；仍无法落定时，
+反注册在尝试后抛出 `result_unknown=True`。
+
 ## Consumer
 
 每个 context 内复用 `ConsumerAPI`。同步入口包括 `get_one_instance()`、

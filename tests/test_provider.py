@@ -660,6 +660,14 @@ async def _arm_background_reregister(engine, state, stub):
     await engine._run_async(arm())
 
 
+async def _await_task(engine, task):
+    """Wait for a task the SDK loop created without leaving that loop."""
+    async def wait():
+        await task
+
+    return await engine._run_async(wait())
+
+
 @pytest.mark.asyncio
 async def test_explicit_overwrite_wins_over_queued_background_reregistration(provider_runtime):
     provider, engine, stub = provider_runtime
@@ -693,7 +701,7 @@ async def test_explicit_overwrite_wins_over_queued_background_reregistration(pro
 
     stub.block_register = False
     await _arm_background_reregister(engine, current, stub)
-    await current.re_register_task
+    await _await_task(engine, current.re_register_task)
     last = [call[1] for call in stub.calls if call[0] == "register"][-1]
     assert last.version.value == "v2"
     assert dict(last.metadata) == {"release": "v2"}
@@ -768,7 +776,7 @@ async def test_failed_overwrite_keeps_registered_state_and_background_reregistra
     assert not state.heartbeat_task.done()
 
     await _arm_background_reregister(engine, state, stub)
-    await state.re_register_task
+    await _await_task(engine, state.re_register_task)
     assert state.request.version == "v1"
     assert state.request.metadata == {"release": "v1"}
     assert [call[1].version.value for call in stub.calls if call[0] == "register"] == ["v1", "v2", "v1"]
@@ -933,7 +941,7 @@ async def test_legacy_connector_register_signature_supports_background_recovery(
     await provider.async_register_instance(registration())
     state = next(iter(engine.register_states._states.values()))
     await _arm_background_reregister(engine, state, stub)
-    await state.re_register_task
+    await _await_task(engine, state.re_register_task)
 
     assert [call[0] for call in stub.calls].count("register") == 2
 
@@ -944,7 +952,7 @@ async def test_background_reregistration_waits_for_server_write(provider_runtime
     await provider.async_register_instance(registration(ttl=5, version="v1"))
     state = next(iter(engine.register_states._states.values()))
     await _arm_background_reregister(engine, state, stub)
-    await state.re_register_task
+    await _await_task(engine, state.re_register_task)
     last = [call for call in stub.calls if call[0] == "register"][-1]
     assert "async-regis" not in last[2]
 
@@ -1010,3 +1018,188 @@ async def test_overwrite_after_recovery_keeps_original_id_deregistration(provide
     assert engine.register_states._states == {}
     assert stub.calls[-1][0] == "deregister"
     assert stub.calls[-1][1].id.value == "explicit-id"
+
+
+@pytest.mark.asyncio
+async def test_id_only_deregister_waits_for_non_heartbeat_overwrite(provider_runtime):
+    provider, engine, stub = provider_runtime
+    first = await provider.async_register(registration(version="v1"))
+    release = await _sdk_event(engine)
+    stub.register_release = release
+    stub.register_block_port = 8080
+    stub.register_started.clear()
+    update = asyncio.create_task(provider.async_register(registration(version="v2")))
+    assert await asyncio.to_thread(stub.register_started.wait, 2)
+
+    deregister = asyncio.create_task(provider.async_deregister(
+        InstanceDeRegisterRequest("", "service-token", "", "", 0, first.instance_id),
+    ))
+    await asyncio.sleep(0.2)
+    assert not deregister.done()
+    assert all(call[0] != "deregister" for call in stub.calls)
+
+    engine.loop.call_soon_threadsafe(release.set)
+    assert (await update).instance_id == "instance-id"
+    await deregister
+    assert [call[1].version.value for call in stub.calls if call[0] == "register"] == ["v1", "v2"]
+    assert stub.calls[-1][0] == "deregister"
+    assert engine.register_states._states == {}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_registration_keeps_lock_until_server_commits(provider_runtime, monkeypatch):
+    provider, engine, stub = provider_runtime
+    original_register = stub.RegisterInstance
+    store = {}
+    pending = []
+    queued = threading.Event()
+    commit_release = await _sdk_event(engine)
+
+    async def register(request, timeout=None, metadata=()):
+        queued.set()
+
+        async def commit():
+            await commit_release.wait()
+            store[stub.instance_id] = request.version.value
+
+        # The server commits the write on its own, even when the client gives up.
+        pending.append(asyncio.create_task(commit()))
+        if "async-regis" not in dict(metadata):
+            await pending[-1]
+        return await original_register(request, timeout, metadata)
+
+    async def deregister(request, timeout=None, metadata=()):
+        stub.record("deregister", request, metadata)
+        removed = store.pop(request.id.value, None)
+        code = ServerCode.ExecuteSuccess if removed is not None else ServerCode.NotFoundResource
+        return response_pb2.Response(code={"value": code})
+
+    monkeypatch.setattr(stub, "RegisterInstance", register)
+    monkeypatch.setattr(stub, "DeregisterInstance", deregister)
+
+    register_task = asyncio.create_task(provider.async_register_instance(registration(version="v1")))
+    assert await asyncio.to_thread(queued.wait, 2)
+    register_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await register_task
+
+    deregister_task = asyncio.create_task(provider.async_deregister(deregistration(instance_id="")))
+    await asyncio.sleep(0.2)
+    assert not deregister_task.done()
+    assert all(call[0] != "deregister" for call in stub.calls)
+
+    engine.loop.call_soon_threadsafe(commit_release.set)
+    await deregister_task
+    assert store == {}
+    assert [call[0] for call in stub.calls] == ["register", "deregister"]
+    assert engine.register_states._states == {}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_deregistration_keeps_lock_until_server_answers(provider_runtime, monkeypatch):
+    provider, engine, stub = provider_runtime
+    await provider.async_register_instance(registration(version="v1"))
+    release = await _sdk_event(engine)
+    started = threading.Event()
+
+    async def deregister(request, timeout=None, metadata=()):
+        stub.record("deregister", request, metadata)
+        started.set()
+        await release.wait()
+        return response_pb2.Response(code={"value": ServerCode.ExecuteSuccess})
+
+    monkeypatch.setattr(stub, "DeregisterInstance", deregister)
+    deregister_task = asyncio.create_task(provider.async_deregister(deregistration(instance_id="")))
+    assert await asyncio.to_thread(started.wait, 2)
+    deregister_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await deregister_task
+
+    update = asyncio.create_task(provider.async_register(registration(version="v2")))
+    await asyncio.sleep(0.2)
+    assert not update.done()
+    assert [call[1].version.value for call in stub.calls if call[0] == "register"] == ["v1"]
+
+    engine.loop.call_soon_threadsafe(release.set)
+    assert (await update).instance_id == "instance-id"
+    assert [call[0] for call in stub.calls] == ["register", "deregister", "register"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_registration_outcome_is_settled_before_deregistration(provider_runtime, monkeypatch):
+    provider, engine, stub = provider_runtime
+    original_register = stub.RegisterInstance
+    store = {}
+    pending = []
+    attempts = 0
+    commit_release = await _sdk_event(engine)
+
+    async def register(request, timeout=None, metadata=()):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            stub.record("register", request, metadata)
+
+            async def commit():
+                await commit_release.wait()
+                store[stub.instance_id] = request.version.value
+
+            # The server took the write, but the client deadline expires first.
+            pending.append(asyncio.create_task(commit()))
+            raise SDKError(ErrorCode.ErrCodeNetworkError, "Polaris RegisterInstance failed: deadline exceeded")
+        # A later write is answered only after the earlier one has committed.
+        while pending:
+            await pending.pop(0)
+        return await original_register(request, timeout, metadata)
+
+    async def deregister(request, timeout=None, metadata=()):
+        stub.record("deregister", request, metadata)
+        removed = store.pop(request.id.value, None)
+        code = ServerCode.ExecuteSuccess if removed is not None else ServerCode.NotFoundResource
+        return response_pb2.Response(code={"value": code})
+
+    monkeypatch.setattr(stub, "RegisterInstance", register)
+    monkeypatch.setattr(stub, "DeregisterInstance", deregister)
+
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register(registration(version="v1"))
+    assert raised.value.err_code == ErrorCode.ErrCodeNetworkError
+    assert raised.value.result_unknown is True
+    assert "outcome unknown" in raised.value.msg
+
+    deregister_task = asyncio.create_task(provider.async_deregister(deregistration(instance_id="")))
+    await asyncio.sleep(0.2)
+    assert not deregister_task.done()
+    assert all(call[0] != "deregister" for call in stub.calls)
+
+    engine.loop.call_soon_threadsafe(commit_release.set)
+    await deregister_task
+    assert store == {}
+    assert [call[0] for call in stub.calls] == ["register", "register", "deregister"]
+    assert stub.calls[-1][1].id.value == "instance-id"
+
+
+@pytest.mark.asyncio
+async def test_definitive_overwrite_settles_unknown_registration(provider_runtime, monkeypatch):
+    provider, engine, stub = provider_runtime
+    original_register = stub.RegisterInstance
+    attempts = 0
+
+    async def register(request, timeout=None, metadata=()):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            stub.record("register", request, metadata)
+            raise SDKError(ErrorCode.ErrCodeNetworkError, "Polaris RegisterInstance failed: deadline exceeded")
+        return await original_register(request, timeout, metadata)
+
+    monkeypatch.setattr(stub, "RegisterInstance", register)
+    with pytest.raises(SDKError) as raised:
+        await provider.async_register(registration(version="v1"))
+    assert raised.value.result_unknown is True
+    assert len(engine.register_states._unsettled) == 1
+
+    assert (await provider.async_register(registration(version="v2"))).instance_id == "instance-id"
+    assert engine.register_states._unsettled == {}
+    await provider.async_deregister(deregistration(instance_id=""))
+    assert [call[0] for call in stub.calls] == ["register", "register", "deregister"]

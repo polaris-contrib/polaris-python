@@ -65,11 +65,14 @@ class ServerCode:
 class SDKError(Exception):
     """SDK failure with a stable local code and optional server response code."""
 
-    def __init__(self, err_code: int, msg: str, server_code: int | None = None):
+    def __init__(self, err_code: int, msg: str, server_code: int | None = None, *,
+                 result_unknown: bool = False):
         super().__init__(err_code, msg)
         self.err_code = err_code
         self.msg = msg
         self.server_code = server_code
+        # True when the server never answered, so the write may still be committed.
+        self.result_unknown = result_unknown
 
 
 def response_code(response: Any) -> int:

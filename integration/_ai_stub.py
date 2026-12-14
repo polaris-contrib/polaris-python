@@ -82,7 +82,14 @@ class AIStub:
         return response_pb2.Response(code={"value": 200000})
 
     async def GetServiceContract(self, request, timeout=None, metadata=()):
-        return response_pb2.Response(code={"value": 200000}, serviceContract=self.contract)
+        contract = self.contract
+        # The public server matches the stored type column against req.name only.
+        if (contract is None
+                or (contract.namespace, contract.service, contract.type or contract.name,
+                    contract.protocol, contract.version)
+                != (request.namespace, request.service, request.name, request.protocol, request.version)):
+            return response_pb2.Response(code={"value": 400202}, info={"value": "not found"})
+        return response_pb2.Response(code={"value": 200000}, serviceContract=contract)
 
     async def GetSkill(self, request, timeout=None, metadata=()):
         self.calls.append(("get_skill", request))

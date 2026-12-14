@@ -45,6 +45,9 @@ metadata = {
 服务契约使用 `ServiceContract` 上报、`GetServiceContractRequest` 查询。服务端按
 `namespace`、`service`、有效 `type`、`protocol` 和 `version` 定位契约。有效 `type`
 优先取非空的 `type`，为空时取 `name`。两个字段均为空时，SDK 默认取 `service`。
+公开版 Polaris 用请求的 `name` 字段计算契约 ID 并查询，不读 `type`，因此 SDK 把
+有效 `type` 同时写入 `name` 和 `type`：上报和查询的 wire identity 始终一致，只传
+`type` 的查询也能命中按 `name` 上报的契约，不需要特定服务端版本。
 
 ```python
 from polaris.pkg.model.contract import (
@@ -95,6 +98,7 @@ result = consumer.get_service_contract(request)
 
 旧调用 `GetServiceContractRequest("default", "svc")` 仍按 `name=type="svc"` 查询。
 MCP 契约按约定使用 `name="mcp"`、`type="mcp"`，与 Go MCP 扩展一致。
+只传 `type="mcp"` 同样按 `name=type="mcp"` 查询。
 
 查询只发送身份字段；`timeout` 是本地 RPC 毫秒预算。上报会传递 name/type、
 namespace/service、protocol/version、revision、content、metadata、service_features

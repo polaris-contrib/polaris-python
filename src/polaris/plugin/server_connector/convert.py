@@ -148,20 +148,28 @@ def _interface_to_proto(interface: InterfaceDescriptor):
     )
 
 
+def _contract_identity(request: GetServiceContractRequest) -> str:
+    """Return the effective type: the first non-empty value among type, name and service."""
+    return request.type or request.name or request.service
+
+
 def contract_query_to_proto(request: GetServiceContractRequest):
     """Convert a lookup into identity fields only.
 
     ``ServiceContract`` extends the query model, so a result can be passed back
     into a lookup; revision, content and capability details must not leak into it.
+
+    The public Polaris server derives the contract ID from ``name`` and looks a
+    contract up by ``name`` alone, so the effective type is sent as both fields.
     """
-    name = request.name or request.service
+    identity = _contract_identity(request)
     return contract_pb2.ServiceContract(
         namespace=request.namespace,
         service=request.service,
         protocol=request.protocol,
         version=request.version,
-        name=name,
-        type=request.type or name,
+        name=identity,
+        type=identity,
     )
 
 
@@ -171,14 +179,14 @@ def contract_report_to_proto(request: ServiceContract):
     The server derives contract, feature and interface IDs. Sending copied IDs
     could update a different version or collide with an existing interface row.
     """
-    name = request.name or request.service
+    identity = _contract_identity(request)
     return contract_pb2.ServiceContract(
         namespace=request.namespace,
         service=request.service,
         protocol=request.protocol,
         version=request.version,
-        name=name,
-        type=request.type or name,
+        name=identity,
+        type=identity,
         revision=request.revision,
         content=request.content,
         metadata=dict(request.metadata or {}),

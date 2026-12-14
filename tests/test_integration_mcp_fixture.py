@@ -137,7 +137,10 @@ def test_fixture_rpc_failure_still_closes_context(runtime, monkeypatch, method):
 
 def test_fixture_contract_report_failure_warns_without_rolling_back_registration(runtime, monkeypatch, capsys):
     stub, contexts, warnings = runtime
-    stub.contract = response_pb2.Response(serviceContract={"namespace": "ns", "service": "mcp"}).serviceContract
+    stub.contract = response_pb2.Response(serviceContract={
+        "namespace": "ns", "service": "mcp", "name": "mcp", "type": "mcp",
+        "protocol": "mcp-streamable-http", "version": "v1",
+    }).serviceContract
     monkeypatch.setattr(stub, "ReportServiceContract",
                         AsyncMock(return_value=response_pb2.Response(code={"value": 500000})))
     assert run_fixture() == 0

@@ -31,7 +31,7 @@ from polaris.pkg.flow.base_flow import RealTimeLimitTask
 from polaris.pkg.flow.base_flow import get_load_cache_values
 from polaris.pkg.flow.admin_server import AdminHttpServer
 from polaris.pkg.flow.lossless import LosslessManager, lossless_http_handlers
-from polaris.pkg.flow.register import RegisterStateManager
+from polaris.pkg.flow.register import RegisterStateManager, server_answered
 from polaris.pkg.model.context import *
 from polaris.pkg.model.core import *
 from polaris.pkg.model.event import SDKEventName, SDKEventType, SDKEventStatus, now_event
@@ -72,6 +72,14 @@ cache_logger = logger.get_logger("cache")
 circuitbreaker_logger = logger.get_logger("circuitbreaker")
 route_logger = logger.get_logger("route")
 stat_report_logger = logger.get_logger("statReport")
+
+
+def _unknown_outcome(error: Exception, operation: str) -> Exception:
+    """State that the server may still commit a write the SDK stopped waiting for."""
+    if not isinstance(error, SDKError):
+        return error
+    return SDKError(error.err_code, f"{error.msg}; {operation} outcome unknown, "
+                                    "the server may still commit it", result_unknown=True)
 
 
 # 保存服务上一次的检测周期的map
@@ -674,10 +682,28 @@ class Engine(BaseEngine):
             req.ttl = DefaultHeartbeatTTL
         req.validate()
         snapshot = copy.deepcopy(req)
+        # The write owns the address lock until the server answers. Cancelling the
+        # caller only stops waiting; it must not release the lock early.
+        write = asyncio.create_task(self._locked_register(req, snapshot))
+        try:
+            return await asyncio.shield(write)
+        except asyncio.CancelledError:
+            write.add_done_callback(self._log_detached_write)
+            raise
+
+    async def _locked_register(self, req: InstanceRegisterRequest,
+                               snapshot: InstanceRegisterRequest) -> InstanceRegisterResponse:
         async with self.register_states.operation_lock(snapshot):
-            response = await self._do_register(snapshot)
+            try:
+                response = await self._do_register(snapshot)
+            except Exception as error:
+                if server_answered(error):
+                    raise
+                self.register_states.mark_unsettled(snapshot)
+                raise _unknown_outcome(error, "instance registration")
             if self._destroyed:
                 raise SDKError(ErrorCode.ErrCodeInvalidStateError, "SDK engine has been destroyed")
+            self.register_states.settle(snapshot)
             req.instance_id = snapshot.instance_id = response.instance_id
             await self.register_states.put(snapshot)
             return response
@@ -691,12 +717,32 @@ class Engine(BaseEngine):
         return await self._run_async(self._async_deregister(req))
 
     async def _async_deregister(self, req: InstanceDeRegisterRequest) -> None:
+        # The write owns the address lock until the server answers, as for registration.
+        write = asyncio.create_task(self._locked_deregister(req))
+        try:
+            return await asyncio.shield(write)
+        except asyncio.CancelledError:
+            write.add_done_callback(self._log_detached_write)
+            raise
+
+    async def _locked_deregister(self, req: InstanceDeRegisterRequest) -> None:
         async with self.register_states.operation_lock(req):
             state = await self.register_states.stop(req)
             outgoing = copy.deepcopy(req)
             if state is not None:
                 outgoing.instance_id = state.request.instance_id
-            await self.svc_connector.deregister_instance(outgoing)
+            unknown = None
+            pending = self.register_states.unsettled(req)
+            if pending is not None:
+                unknown = await self._settle_registration(pending, outgoing)
+            try:
+                await self.svc_connector.deregister_instance(outgoing)
+            except Exception as error:
+                if server_answered(error):
+                    raise
+                raise _unknown_outcome(error, "instance deregistration")
+            if unknown is not None:
+                raise unknown
             if state is not None:
                 self.register_states.forget(state)
             event_center = self.global_ctx.core_map.get(ContextKeyEventCenter)
@@ -707,6 +753,36 @@ class Engine(BaseEngine):
                     namespace=outgoing.namespace, service=outgoing.service,
                     instance_id=outgoing.instance_id, host=outgoing.host, port=outgoing.port,
                 ))
+
+    async def _settle_registration(self, pending: InstanceRegisterRequest,
+                                   outgoing: InstanceDeRegisterRequest) -> Exception | None:
+        """Get a definitive answer for a registration that may still commit.
+
+        The server handles writes for one address in order, so re-sending the
+        snapshot settles the earlier attempt before the instance is removed.
+        Returns the error to raise after deregistration when it stays unknown.
+        """
+        try:
+            response = await self._do_register(pending)
+        except Exception as error:
+            if server_answered(error):
+                self.register_states.settle(pending)
+                return None
+            return _unknown_outcome(error, "instance registration")
+        self.register_states.settle(pending)
+        outgoing.instance_id = response.instance_id
+        return None
+
+    def _log_detached_write(self, task: asyncio.Task) -> None:
+        """Report a write that finished after its caller stopped waiting."""
+        with logger.use_context_logger(self.global_ctx.logger):
+            if task.cancelled():
+                network_logger.warning("instance write cancelled while the server may still commit it")
+            elif task.exception() is None:
+                network_logger.info("instance write finished after its caller stopped waiting")
+            else:
+                network_logger.warning("instance write failed after its caller stopped waiting: %s",
+                                       task.exception())
 
     def sync_lossless_register(self, req: InstanceRegisterRequest) -> None:
         """Run lossless online for one instance on the SDK event loop."""

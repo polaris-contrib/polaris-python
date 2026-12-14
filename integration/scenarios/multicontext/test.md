@@ -69,7 +69,7 @@ stub 为每个 channel 保存 owner loop、clientId、调用记录和关闭状�
 
 - 两个 channel 属于不同事件循环、具有不同 clientId；
 - Token 进入正确的 `x-polaris-token` metadata；
-- 注册使用异步 metadata、正确 host 和 TTL；
+- 注册不携带 `async-regis`，等待服务端确认写入，host 和 TTL 正确；
 - 每个 context 恰好注册和反注册一次；
 - 第一个 context 至少心跳一次，第二个在第一个销毁后继续心跳；
 - 两个 context 发现各自独立实例；
