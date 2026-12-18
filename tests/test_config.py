@@ -439,7 +439,7 @@ def test_defaults_match_java_configuration() -> None:
     assert vars(consumer.get_local_cache()) == {
         "type": "inmemory", "service_expire_time": 86400000, "service_refresh_interval": 2000,
         "persist_dir": "./polaris/backup", "persist_max_write_retry": 1, "persist_max_read_retry": 0,
-        "persist_retry_interval": 500, "plugin": {},
+        "persist_retry_interval": 500, "plugin": {}, "persist_enable": True,
     }
     assert vars(consumer.get_service_router()) == {
         "before_chain": ["isolatedRouter"], "chain": ["metadataRouter"],

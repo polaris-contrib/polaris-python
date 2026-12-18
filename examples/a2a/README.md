@@ -24,18 +24,24 @@ POLARIS_SERVER_ADDRESS=127.0.0.1:8091 POLARIS_SERVICE_TOKEN=token \
   make -C examples run DEMO=a2a ARGS="--namespace default --duration 60"
 ```
 
-The process binds `--host` and `--port` (default `127.0.0.1:0`), rewrites the
+The process binds `--host` and `--port` (`--port` defaults to `0`). When
+`--host` is omitted, it calls `get_local_host(POLARIS_SERVER_ADDRESS)` to use
+the local TCP source IP for reaching Polaris, binds that IP, rewrites the
 three canonical interfaces to the actual address, and prints the callable
-endpoints. One AgentCard registers one instance: `service` comes from
+endpoints. Pass `--host` explicitly to override the advertised and listening
+IP. One AgentCard registers one instance: `service` comes from
 `AgentCard.name`, `host` comes from the interfaces, `version` comes from
 `AgentCard.version`, and `protocol` stays empty. The instance identity port
 defaults to `registration_port=1`; use `--registration-port` when separate
 versions need to coexist.
 
+Use the host printed by the example in the commands below (or pass
+`--host 127.0.0.1` for local-only access).
+
 Invoke the JSON-RPC 1.0 interface:
 
 ```bash
-curl -sS http://127.0.0.1:<业务端口>/a2a/v1 \
+curl -sS http://<host>:<业务端口>/a2a/v1 \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"messageId":"request-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}'
 ```
@@ -50,7 +56,7 @@ HTTP+JSON 1.0 publishes `/rest` as its base URL. Send messages to
 `/rest/message:send`:
 
 ```bash
-curl -sS http://127.0.0.1:<业务端口>/rest/message:send \
+curl -sS http://<host>:<业务端口>/rest/message:send \
   -H 'Content-Type: application/json' \
   -d '{"message":{"messageId":"request-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}'
 ```
@@ -62,7 +68,8 @@ Message has no `kind` field. The 0.3 binding returns a direct Message with
 available as aliases.
 
 Use `--no-serve` to register an already-running external Agent. In that mode the
-card is used as-is and the example does not bind or serve the three interfaces.
+card is used as-is and the example does not bind or serve the three interfaces;
+make sure the card advertises an IP reachable by the registry's consumers.
 
 Multi-port grouping, mixed-schema validation and peer-instance selection are integration
 fixture behavior and are not repeated in this example.

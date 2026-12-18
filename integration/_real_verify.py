@@ -56,9 +56,13 @@ from integration._runtime import (
     resolve_e2e_namespace,
     verification_directory,
 )
-from polaris import Configuration, SDKEventName, SkillAPI, init_context_by_config
+from polaris import AgentDiscoveryAPI, Configuration, SDKEventName, SkillAPI, init_context_by_config
 from polaris.api.log import LogOptions
-from polaris.pkg.model.error import SDKError
+from polaris.pkg.model.agent_discovery import (
+    DiscoverAgentInstancesRequest,
+    GetAgentServicesRequest,
+)
+from polaris.pkg.model.error import ErrorCode, SDKError
 from polaris.pkg.model.service import GetInstancesRequest
 from polaris.pkg.model.skill import SkillListRequest
 
@@ -777,6 +781,123 @@ def verify_circuitbreaker(env, address, service_token, namespace):
     }
 
 
+def verify_agent_discovery(env, address, service_token, namespace):
+    """Register an A2A Agent and read it through the public AgentDiscoveryAPI."""
+    service = service_name("agent-discovery")
+    host = get_local_host(address)
+    authority = f"[{host}]" if ":" in host else host
+    card = {
+        "name": service,
+        "description": "Polaris Python Agent discovery integration fixture",
+        "version": "1.0.0",
+        "supportedInterfaces": [{
+            "url": f"http://{authority}:8080/a2a/v1",
+            "protocolBinding": "JSONRPC",
+            "protocolVersion": "1.0",
+        }],
+        "capabilities": {"streaming": False},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [{
+            "id": "agent-discovery-e2e",
+            "name": "Agent Discovery E2E",
+            "description": "Integration fixture for AI Agent catalog discovery",
+            "tags": ["polaris", "a2a", "auto-discovery"],
+        }],
+    }
+    run = Path(env["POLARIS_DEMO_RUN_DIR"])
+    card_path = run / "work" / "agent-discovery-card.json"
+    card_path.parent.mkdir(parents=True, exist_ok=True)
+    card_path.write_text(json.dumps(card, indent=2), encoding="utf-8")
+    process, result = start_demo(EXAMPLES / "a2a/main.py", [
+        "--server", address, "--token", service_token, "--namespace", namespace,
+        "--card", str(card_path), "--port", "0", "--keep-running",
+    ], env, "instance_id", timeout=90)
+    probe = None
+    try:
+        config = Configuration()
+        config.set_default()
+        config.get_global().get_admin().port = 0
+        config.get_global().get_api().bind_ip = "127.0.0.1"
+        connector = config.get_global().get_server_connector()
+        connector.addresses = [address]
+        connector.token = env.get("POLARIS_TOKEN", "")
+        config.get_consumer().get_local_cache().persist_dir = str(
+            run / "polaris" / "backup" / "agent-discovery-probe"
+        )
+        configure_e2e_event_reporting(config, env)
+        probe = init_context_by_config(
+            config,
+            log_options=LogOptions(log_dir=run / "polaris" / "log" / "agent-discovery-probe"),
+        )
+        api = AgentDiscoveryAPI(probe)
+        deadline = time.monotonic() + 90
+        snapshot = None
+        last_error = None
+        matched = None
+        while time.monotonic() < deadline:
+            try:
+                snapshot = api.get_agent_services(GetAgentServicesRequest(namespace))
+                matched = next(
+                    (
+                        item
+                        for item in snapshot.services
+                        if item.namespace == namespace and item.name == service
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    break
+                last_error = AssertionError(
+                    f"catalog has no {namespace}/{service}: "
+                    f"{sorted(item.name for item in snapshot.services)}"
+                )
+            except SDKError as error:
+                if error.err_code == ErrorCode.ErrCodeAgentDiscoveryUnsupported:
+                    raise RuntimeError(
+                        "target Polaris or connector does not support AI Agent catalog discovery"
+                    ) from error
+                last_error = error
+            except (OSError, RuntimeError, TimeoutError) as error:
+                last_error = error
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(
+                f"Agent catalog did not return {namespace}/{service}: {last_error}"
+            )
+        instances = api.discover_agent_instances(
+            DiscoverAgentInstancesRequest(namespace, service),
+        )
+        instance_ids = sorted(node.get_id() for node in instances.get_instances())
+        if result["instance_id"] not in instance_ids:
+            raise AssertionError(
+                f"instance {result['instance_id']} missing from one-shot result {instance_ids}"
+            )
+        assert_instance_host(result["host"], address)
+        if process.poll() is not None:
+            raise RuntimeError("Agent discovery provider exited during verification")
+        return {
+            "service": service,
+            "namespace": namespace,
+            "catalog_revision": snapshot.catalog_revision,
+            "service_names": sorted(item.name for item in snapshot.services),
+            "matched_namespace": matched.namespace,
+            "instance_ids": instance_ids,
+            "effect": (
+                "read the AI Agent catalog snapshot, refreshed it through the subscription "
+                "and queried selected service instances with AgentDiscoveryAPI"
+            ),
+        }
+    finally:
+        if probe is not None:
+            probe.destroy()
+        stop_demo(
+            process,
+            run / "work" / "agent-discovery-provider.log",
+            "Agent discovery provider",
+        )
+
+
 def verify_discovery_demo(name, env, address, service_token, namespace):
     api_timeout = str(scenario_api_timeout_ms(env))
     scenarios = {
@@ -1044,6 +1165,8 @@ def run_scenario(name, address, service_token, namespace, env):
             "kept_running": True,
             "effect": "reported real HTTP call metrics to Pushgateway and kept running",
         }
+    if name == "agent_discovery":
+        return verify_agent_discovery(env, address, service_token, namespace)
     if name == "a2a":
         service = service_name(name)
         agent_version = timestamp_value()
@@ -1085,7 +1208,7 @@ def run_scenario(name, address, service_token, namespace, env):
         card_path.write_text(json.dumps(card, indent=2), encoding="utf-8")
         process, result = start_demo(EXAMPLES / "a2a/main.py", [
             "--server", address, "--token", service_token, "--namespace", namespace,
-            "--card", str(card_path), "--host", host, "--port", "0",
+            "--card", str(card_path), "--port", "0",
             "--keep-running",
         ], env, "instance_id", timeout=90)
         if result.get("transport") != "JSONRPC":

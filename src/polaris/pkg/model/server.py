@@ -180,11 +180,13 @@ class InstanceRegisterResponse:
 
 # InstanceDiscoverRequest 服务发现请求
 class InstanceDiscoverRequest:
-    def __init__(self, type, name, namespace, revision=""):
+    def __init__(self, type, name, namespace, revision="", service_type=0):
         self.type = type
         self.name = name
         self.namespace = namespace
         self.revision = revision
+        # Optional ServiceType filter for catalog (SERVICES) requests; 0 keeps existing behavior.
+        self.service_type = service_type
 
 
 # ReportClientRequest 客户端上报请求信息

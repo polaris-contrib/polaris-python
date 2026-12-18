@@ -51,6 +51,12 @@ class ErrorCode:
     ErrCodeDataNotChange = 1016
     # 写入结果未知：服务端未应答，或同一实例仍有未落定的写入
     ErrCodeUnknownResult = 1017
+    # 当前连接器或服务端不支持 Agent 服务目录查询（对齐 Go ErrCodeAgentDiscoveryUnsupported）
+    ErrCodeAgentDiscoveryUnsupported = 1033
+    # 未授权访问（对齐 Go ErrCodeUnauthorized）
+    ErrCodeUnauthorized = 2007
+    # 请求被限流或超出容量限制（对齐 Go ErrCodeRequestLimit）
+    ErrCodeRequestLimit = 2008
 
 
 class ServerCode:
@@ -59,22 +65,32 @@ class ServerCode:
     ExecuteSuccess = 200000
     DataNotChange = 200001
     NoNeedUpdate = 200002
+    ClientAPINotOpen = 400401
     ExistedResource = 400201
     NotFoundResource = 400202
     NotFoundService = 400301
+    AuthTokenForbidden = 403001
+    OperationRoleForbidden = 403002
+    APIRateLimit = 403003
+    BatchSizeOverLimit = 400003
+    MaximumCapacityExceeded = 400230
+    InstanceTooManyRequests = 429001
+    IPRateLimit = 429002
 
 
 class SDKError(Exception):
     """SDK failure with a stable local code and optional server response code."""
 
     def __init__(self, err_code: int, msg: str, server_code: int | None = None, *,
-                 result_unknown: bool = False):
+                 result_unknown: bool = False, reason: str = ""):
         super().__init__(err_code, msg)
         self.err_code = err_code
         self.msg = msg
         self.server_code = server_code
         # True when the server never answered, so the write may still be committed.
         self.result_unknown = result_unknown
+        # Optional adapter-facing reason used to distinguish errors sharing one local code.
+        self.reason = reason
 
 
 def response_code(response: Any) -> int:

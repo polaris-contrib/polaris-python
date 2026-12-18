@@ -88,6 +88,9 @@ def discover_request_to_proto(request: InstanceDiscoverRequest):
     pb_discover_instance = DiscoverRequest()
     pb_discover_instance.type = request.type
     pb_discover_instance.service.CopyFrom(service_to_proto(request.name, request.namespace, request.revision))
+    service_type = getattr(request, "service_type", 0)
+    if service_type:
+        pb_discover_instance.service.service_type = service_type
     return pb_discover_instance
 
 

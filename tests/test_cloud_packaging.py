@@ -33,6 +33,11 @@ pytestmark = pytest.mark.skipif(
     reason="cloud packaging scripts require a POSIX shell",
 )
 
+requires_python312 = pytest.mark.skipif(
+    sys.version_info[:2] != (3, 12),
+    reason="stages the running interpreter as python3.12 for the bundled runtime",
+)
+
 REPO = Path(__file__).resolve().parents[1]
 CLOUD = REPO / "integration" / "cloud"
 
@@ -225,6 +230,7 @@ def staged_env(bin_dir):
     return env
 
 
+@requires_python312
 def test_cleanup_uses_bundled_runtime_without_run_e2e(tmp_path):
     root = write_staged_package(tmp_path)
     bin_dir = staged_bin_dir(tmp_path, {"python3.12": True})
@@ -251,6 +257,7 @@ def test_cleanup_uses_bundled_runtime_without_run_e2e(tmp_path):
     assert str(root / "runtime") in payload["pythonpath"].split(os.pathsep)
 
 
+@requires_python312
 def test_cleanup_skips_unusable_python3_12_for_bundled_runtime(tmp_path):
     root = write_staged_package(tmp_path)
     bin_dir = staged_bin_dir(tmp_path, {"python3.12": False, "python3": True})

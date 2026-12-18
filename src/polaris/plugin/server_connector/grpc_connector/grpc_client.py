@@ -298,6 +298,26 @@ class GrpcConnector(BaseServerConnector):
             )
         return response
 
+    async def discover_once(
+        self,
+        request: InstanceDiscoverRequest,
+        timeout_seconds: float | None = None,
+    ) -> response_pb2.DiscoverResponse:
+        """Send one INSTANCE discover request on an independent, short-lived stream."""
+        if self._closed:
+            raise SDKError(ErrorCode.ErrCodeInvalidStateError, "gRPC connector has been closed")
+        connection = await self._connection()
+        async with self._request_slot():
+            response = await connection.discover_once(
+                discover_request_to_proto(request), timeout_seconds=timeout_seconds,
+            )
+        if self.logger is not None:
+            self.logger.debug(
+                "Discover once namespace=%s service=%s type=%s instances=%s",
+                request.namespace, request.name, request.type, len(response.instances),
+            )
+        return response
+
     async def stop_discover(self, request: InstanceDiscoverRequest) -> None:
         """Close one idle resource stream without closing shared gRPC channels."""
         key = self._stream_key(request)

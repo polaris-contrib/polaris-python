@@ -23,16 +23,20 @@ POLARIS_SERVER_ADDRESS=127.0.0.1:8091 POLARIS_SERVICE_TOKEN=token \
   make -C examples run DEMO=a2a ARGS="--namespace default --duration 60"
 ```
 
-进程监听 `--host` 和 `--port`（默认 `127.0.0.1:0`），把三个标准接口改写成实际
-绑定地址，并打印可调用 endpoint。一张 AgentCard 注册一个实例：`service` 取
+进程监听 `--host` 和 `--port`（`--port` 默认 `0`）。未传 `--host` 时，示例调用
+`get_local_host(POLARIS_SERVER_ADDRESS)` 获取本机到 Polaris 的 TCP 源 IP，
+使用该 IP 监听并把三个标准接口改写成实际绑定地址，然后打印可调用 endpoint。
+显式传入 `--host` 可覆盖公布和监听的 IP。一张 AgentCard 注册一个实例：`service` 取
 `AgentCard.name`，`host` 取接口中的 IP，`version` 取 `AgentCard.version`，
 `protocol` 为空。实例身份端口默认 `registration_port=1`；并行保留不同版本时，用
 `--registration-port` 指定不同端口。
 
+下面命令中的 `<host>` 使用示例打印的地址；仅本机访问时可显式传 `--host 127.0.0.1`。
+
 调用 JSON-RPC 1.0：
 
 ```bash
-curl -sS http://127.0.0.1:<业务端口>/a2a/v1 \
+curl -sS http://<host>:<业务端口>/a2a/v1 \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"messageId":"request-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}}'
 ```
@@ -46,7 +50,7 @@ JSON-RPC 0.3 使用 `/a2a/legacy`、`message/send` 和旧版 text part：
 HTTP+JSON 1.0 在卡片中公布 `/rest` 基址，实际向 `/rest/message:send` 提交消息：
 
 ```bash
-curl -sS http://127.0.0.1:<业务端口>/rest/message:send \
+curl -sS http://<host>:<业务端口>/rest/message:send \
   -H 'Content-Type: application/json' \
   -d '{"message":{"messageId":"request-1","role":"ROLE_USER","parts":[{"text":"hello"}]}}'
 ```
@@ -57,14 +61,14 @@ JSON-RPC `result` 和 REST 响应体中；内部 1.0 Message 不含 `kind` 字�
 `/rest` 和 `/rest/v1/message:send` 继续保留为兼容别名。
 
 给 `--no-serve` 可以保留“注册外部已运行 Agent”的用法；该模式不会绑定或提供这三个
-接口，卡片按原文件内容注册。
+接口，卡片按原文件内容注册；面向真实注册中心时请确保卡片中的 IP 可被调用方访问。
 
 多端口分组、混合 schema 校验和 peer 实例选择属于集成测试 Fixture 的复杂场景，
 不在公开示例中重复实现。
 
-本目录的 `agent-card.json` 是 A2A 1.0 卡片，包含三个指向 `127.0.0.1:8080`
-的接口。`--serve` 会用实际绑定的 host 和业务端口覆盖 URL；0.3 card schema
-通过 `--a2a-version 0.3` 选择。
+本目录的 `agent-card.json` 是 A2A 1.0 卡片模板，包含三个指向 `127.0.0.1:8080`
+的接口。`--serve` 会用实际绑定的 host（默认本机到 Polaris 的路由源 IP）和业务端口
+覆盖 URL；0.3 card schema 通过 `--a2a-version 0.3` 选择。
 
 应用写入的 metadata 必须包含 `ai-agent-name`、`ai-agent-card` 和
 `ai-a2a-version`。发现结果中还可能包含注册中心补充的 `region`、`zone`、`campus`
