@@ -2417,7 +2417,7 @@ def test_cleanup_fails_when_an_owned_process_survives(example_tree, monkeypatch)
         with pytest.raises(RuntimeError, match="Failed to stop integration processes"):
             manager.cleanup(selected, SimpleNamespace(force=True, dry_run=False))
     finally:
-        os.kill(process.pid, signal.SIGKILL)
+        process.kill()
         process.communicate(timeout=5)
 
 
