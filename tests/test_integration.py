@@ -24,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import urllib.error
 from datetime import datetime
 from pathlib import Path
@@ -1460,8 +1461,24 @@ def script_registry_client(monkeypatch, pids=(4242,)):
     return stopped
 
 
+class _ManagerTime:
+    """Give the integration manager its own clock and sleep.
+
+    Patching ``time.monotonic`` on the shared module also changes what psutil
+    and other libraries read, so the number of ticks, and with it the retry
+    count the tests assert, would depend on the machine.
+    """
+
+    def __init__(self, monotonic, sleep):
+        self.monotonic = monotonic
+        self.sleep = sleep
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 def ticking_clock(monkeypatch, step=5.0):
-    """Make the cleanup's monotonic clock advance on every reading."""
+    """Make the cleanup's monotonic clock advance on every manager reading."""
     readings = [0.0]
 
     def monotonic():
@@ -1469,7 +1486,9 @@ def ticking_clock(monkeypatch, step=5.0):
         readings[0] += step
         return value
 
-    monkeypatch.setattr(manager.time, "monotonic", monotonic)
+    monkeypatch.setattr(
+        manager, "time", _ManagerTime(monotonic, lambda _seconds: None)
+    )
 
 
 def fake_clock(monkeypatch):
