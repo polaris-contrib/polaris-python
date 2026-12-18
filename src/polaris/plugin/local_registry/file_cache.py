@@ -44,6 +44,7 @@ CACHE_FILE_SUFFIX = ".json"
 CACHE_READ_ERRORS = (OSError, DecodeError, json_format.ParseError, UnicodeDecodeError)
 DISCOVER_TYPE_FILE_NAMES = {
     1: "instance",
+    6: "agent_services",
 }
 logger = get_logger("cache")
 
@@ -208,7 +209,9 @@ class LocalFileCache:
             )
 
     def _copy_request(self, service):
-        return InstanceDiscoverRequest(service.type, service.name, service.namespace)
+        return InstanceDiscoverRequest(service.type, service.name, service.namespace,
+                                       getattr(service, "revision", ""),
+                                       getattr(service, "service_type", 0))
 
     def _copy_response(self, data):
         snapshot = response_pb2.DiscoverResponse()

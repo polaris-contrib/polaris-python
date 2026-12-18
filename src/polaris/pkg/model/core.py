@@ -20,6 +20,9 @@ class EventType:
 
     Routing = 0x2002
 
+    # AI Agent 服务目录快照，与 Go EventAgentServices 取值和名称一致
+    AgentServices = 0x2013
+
 
 # 服务的唯一标识key
 class ServiceKey:

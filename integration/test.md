@@ -77,7 +77,7 @@
 | loadbalancer/random | 同步 / 异步均匀随机选择 |
 | loadbalancer/wr | 同步 / 异步加权随机选择 |
 | multicontext | 独立 clientId、连接、心跳、缓存、日志和销毁 |
-| mcp/a2a/skill/monitoring | AI Registry 和指标导出链路 |
+| mcp/a2a/skill/agent_discovery/monitoring | AI Registry 和指标导出链路 |
 | events | 实例缓存事件和本地实例熔断事件 |
 
 离线验证只替换必要的 gRPC 边界；配置、Context、缓存、路由、负载均衡、
@@ -242,6 +242,7 @@ JSON，`result.json` 的 `exit_code` 为 0 才通过，`verification.log` 保存
 | mcp | 注册普通 Instance，契约含 lookup、document、summarize，进程保持运行 |
 | skill | 查询并下载已发布 Skill；名称未提供时发现或创建并保留固定 fixture，后续运行优先复用，输出含 `zip_size` |
 | a2a | 在动态端口提供 JSON-RPC 1.0、JSON-RPC 0.3 和 HTTP+JSON 1.0，注册一个实例并实际调用三个接口 |
+| agent_discovery | 注册一个带 AgentCard 的实例，通过 `AgentDiscoveryAPI` 等待目录快照中出现该服务，再用一次性实例查询确认返回刚注册的实例 ID |
 | monitoring | 本机 echo 三次调用 200、503、200，指标推到 `<host>:9091`，`calls=3` 且 `pushes>=1`，然后反注册 |
 | events | 注册唯一 Provider，再使用真实注册中心发现并断言 `OnServiceAdded`；Provider 保持运行 |
 

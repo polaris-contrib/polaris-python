@@ -28,6 +28,7 @@ import urllib.error
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import psutil
 import pytest
@@ -354,9 +355,14 @@ def test_real_a2a_verification_uses_standard_bindings_and_rejects_invalid_respon
     monkeypatch.setattr(real, "get_local_host", lambda _address: "127.0.0.1")
     monkeypatch.setattr(real, "timestamp_value", lambda: "20261116173045123")
     monkeypatch.setattr(real, "assert_instance_host", lambda *_args: None)
-    monkeypatch.setattr(real, "start_demo", lambda *_args, **_kwargs: (
-        SimpleNamespace(poll=lambda: None), result,
-    ))
+    started = {}
+
+    def start_demo(script, arguments, *_args, **_kwargs):
+        started["script"] = script
+        started["arguments"] = arguments
+        return SimpleNamespace(poll=lambda: None), result
+
+    monkeypatch.setattr(real, "start_demo", start_demo)
     monkeypatch.setattr(real, "post_json", post_json)
     env = {"POLARIS_DEMO_RUN_DIR": str(tmp_path)}
     if invalid_interface:
@@ -367,10 +373,15 @@ def test_real_a2a_verification_uses_standard_bindings_and_rejects_invalid_respon
         verified = real.run_scenario("a2a", "registry:8091", "", "ns", env)
         assert verified["interfaces"] == sorted(endpoints)
         assert calls == ["jsonrpc_v1", "jsonrpc_v03", "http_json_v1"]
+        assert started["script"] == real.EXAMPLES / "a2a/main.py"
+        assert "--host" not in started["arguments"]
     card = json.loads(
         (tmp_path / "work" / "a2a-agent-card.json").read_text(encoding="utf-8")
     )
     assert card["version"] == "20261116173045123"
+    assert {
+        urlsplit(item["url"]).hostname for item in card["supportedInterfaces"]
+    } == {"127.0.0.1"}
 
 
 def test_real_verification_startup_budget_covers_api_timeout_and_outer_budget():
@@ -613,9 +624,22 @@ def test_real_instance_host_uses_polaris_route_source_ip(monkeypatch):
     "mcp/main.py",
     "monitoring/main.py",
     "lossless/provider/main.py",
+    "a2a/main.py",
 ])
 def test_real_instance_registration_uses_local_route_host(relative_path):
     source = (REPO / "examples" / relative_path).read_text(encoding="utf-8")
+    assert "get_local_host(" in source
+
+
+@pytest.mark.parametrize("relative_path", [
+    "circuitbreaker_consumer.py",
+    "circuitbreaker_provider.py",
+    "lossless_provider.py",
+    "mcp.py",
+    "monitoring.py",
+])
+def test_real_integration_fixture_registration_uses_local_route_host(relative_path):
+    source = (REPO / "integration" / "fixtures" / relative_path).read_text(encoding="utf-8")
     assert "get_local_host(" in source
 
 

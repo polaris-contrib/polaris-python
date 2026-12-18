@@ -65,6 +65,16 @@ class BaseServerConnector(ABC):
         """Release discovery state for one resource after its reader has stopped."""
         pass
 
+    async def discover_once(
+        self,
+        request: InstanceDiscoverRequest,
+        timeout_seconds: float | None = None,
+    ):
+        """Send one independent discovery request for the selected Agent's instances."""
+        from polaris.pkg.model.error import ErrorCode, SDKError
+        raise SDKError(ErrorCode.ErrCodeAgentDiscoveryUnsupported,
+                       "agent discovery is unsupported by this connector")
+
     """
     心跳上报
     """

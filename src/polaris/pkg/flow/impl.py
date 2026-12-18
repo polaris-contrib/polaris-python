@@ -533,6 +533,32 @@ class Engine(BaseEngine):
     async def _async_get_services(self):
         return tuple(self.registry.get_services())
 
+    def sync_get_agent_services(self, namespace: str):
+        """Read the local AI Agent catalog snapshot, loading once when needed."""
+        return self._run_sync(self._get_agent_services(namespace))
+
+    async def async_get_agent_services(self, namespace: str):
+        """Asynchronously read the local AI Agent catalog snapshot."""
+        return await self._run_async(self._get_agent_services(namespace))
+
+    async def _get_agent_services(self, namespace: str):
+        from polaris.pkg.flow import agent_discovery_flow
+        return await agent_discovery_flow.get_agent_services(
+            self.registry, self.configuration, namespace,
+        )
+
+    def sync_discover_agent_instances(self, namespace: str, service: str):
+        """One-shot instance discovery for one selected AI Agent service."""
+        return self._run_sync(self._discover_agent_instances(namespace, service))
+
+    async def async_discover_agent_instances(self, namespace: str, service: str):
+        """Asynchronously run one one-shot instance discovery for an Agent service."""
+        return await self._run_async(self._discover_agent_instances(namespace, service))
+
+    async def _discover_agent_instances(self, namespace: str, service: str):
+        from polaris.pkg.flow import agent_discovery_flow
+        return await agent_discovery_flow.discover_agent_instances(self, namespace, service)
+
     async def _query_instances(self, req, mode, load=True):
         from polaris.pkg.model.service import InstancesResponse
         result = await self._async_get_instances(req, load=load)
@@ -1055,11 +1081,29 @@ class Engine(BaseEngine):
             if task.runner is not None and task.runner is not asyncio.current_task() and not task.runner.done():
                 task.runner.cancel()
                 await asyncio.gather(task.runner, return_exceptions=True)
-        request = InstanceDiscoverRequest(1, service_key.service, service_key.namespace)
+        if service_key.event_type == EventType.AgentServices:
+            from polaris.pkg.flow import agent_discovery_flow
+            request = agent_discovery_flow.catalog_stream_request(service_key.namespace)
+            backup_request = agent_discovery_flow.catalog_backup_request(
+                service_key.namespace, service_key.service,
+            )
+        else:
+            request = InstanceDiscoverRequest(1, service_key.service, service_key.namespace)
+            backup_request = request
         try:
             await self.svc_connector.stop_discover(request)
         finally:
-            await self.file_cache.delete(request)
+            if self._persist_enabled():
+                await self.file_cache.delete(backup_request)
+
+    def _persist_enabled(self) -> bool:
+        config = getattr(self, "configuration", None)
+        if config is None:
+            return True
+        try:
+            return config.get_consumer().get_local_cache().is_persist_enable()
+        except AttributeError:
+            return True
 
     def _service_update_active(self, task):
         return self.update_task_set.get(task.service_key) is task and not task.cache_obj.invalid
@@ -1085,6 +1129,13 @@ class Engine(BaseEngine):
 
     async def process_update_task(self, task: ServiceUpdateTask):
         if not self._service_update_active(task) or task.cache_obj.loading or not task.need_update():
+            return
+
+        if task.service_key.event_type == EventType.AgentServices:
+            from polaris.pkg.flow import agent_discovery_flow
+            await agent_discovery_flow.refresh_catalog(
+                self.registry, self, self.configuration, task,
+            )
             return
 
         revision = self.registry.get_service_revision(task.service_key.service, task.service_key.namespace,
@@ -1129,7 +1180,8 @@ class Engine(BaseEngine):
                 if update_ret is False:
                     cache_logger.error("Failed to update service %s", task.service_key.__dict__)
                     break
-                self.file_cache.save(request, ret)
+                if self._persist_enabled():
+                    self.file_cache.save(request, ret)
                 task.last_update_time = int(time.time() * 1000)
 
             except SDKError as err:
@@ -1329,6 +1381,11 @@ def _initialize_flow_engine(flow_engine, config, plugins, global_ctx):
     )
 
     global_ctx.set_value(ContextKeyEngine, flow_engine)
+    try:
+        from polaris.pkg.flow import agent_discovery_flow
+        agent_discovery_flow.restore_persisted_agent_services(flow_engine, flow_engine.registry, config)
+    except Exception:
+        cache_logger.warning("failed to restore persisted Agent catalog snapshots: %s", traceback.format_exc())
     logger.info(
         "polaris engine initialized clientId=%s version=%s protocol=%s addresses=%s "
         "localCache=%s loadBalancer=%s routers=%s circuitBreakers=%s lossless=%s "

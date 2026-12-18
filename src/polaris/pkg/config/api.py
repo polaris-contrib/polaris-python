@@ -306,7 +306,8 @@ class LocalCacheConfig:
     def __init__(self, service_expire_time: int | None = None, service_refresh_interval: int | None = None, persist_dir: str = "",
                  type: str = "",
                  persist_max_write_retry: int = 0,
-                 persist_max_read_retry: int = 0, persist_retry_interval: int | None = None, plugin: Dict = None):
+                 persist_max_read_retry: int = 0, persist_retry_interval: int | None = None, plugin: Dict = None,
+                 persist_enable: bool = True):
         # 	// consumer.localCache.service.expireTime,
         # 	// 服务的超时淘汰时间
         # 	ServiceExpireTime *time.Duration `yaml:"serviceExpireTime"`
@@ -334,6 +335,7 @@ class LocalCacheConfig:
         self.persist_max_write_retry = persist_max_write_retry
         self.persist_max_read_retry = persist_max_read_retry
         self.persist_retry_interval = persist_retry_interval
+        self.persist_enable = persist_enable
         if plugin is None:
             self.plugin = {}
         else:
@@ -367,6 +369,10 @@ class LocalCacheConfig:
         """Return the delay between disk retries in milliseconds."""
         return self.persist_retry_interval
 
+    def is_persist_enable(self) -> bool:
+        """Report whether local cache snapshots may be written to and read from disk."""
+        return bool(self.persist_enable)
+
     def get_plugin_config(self, plugin_name: str, value):
         return load_plugin_config("localCache", plugin_name, self.plugin, value)
 
@@ -380,6 +386,9 @@ class LocalCacheConfig:
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
                                "LocalCacheConfig: %s must be non-negative integer" % name)
+        if not isinstance(self.persist_enable, bool):
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
+                           "LocalCacheConfig: persist_enable must be a boolean")
 
     def set_default(self):
         if self.service_expire_time is None:

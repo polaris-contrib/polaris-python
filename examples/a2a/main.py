@@ -37,6 +37,7 @@ sys.path[:0] = [str(REPO / "src"), str(REPO)]
 from examples._support import (
     demo_backup_directory,
     demo_log_options,
+    get_local_host,
     wait_for_operation_or_stop,
     wait_for_stop,
 )
@@ -358,7 +359,9 @@ async def run(args):
     stop = asyncio.Event()
     try:
         if getattr(args, "serve", False):
-            listen_host = getattr(args, "host", "127.0.0.1")
+            listen_host = getattr(args, "host", None)
+            if not listen_host:
+                listen_host = get_local_host(args.server.split(",", 1)[0].strip())
             listen_port = getattr(args, "port", 0)
             app, runner, bound_port = await start_a2a_server(listen_host, listen_port)
             card = build_agent_card(
@@ -482,7 +485,10 @@ def main(argv=None):
     parser.add_argument("--namespace", default="default")
     parser.add_argument("--card", default=str(Path(__file__).with_name("agent-card.json")))
     parser.add_argument("--a2a-version", choices=("0.3", "1.0"), default="1.0")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument(
+        "--host",
+        help="Advertised and listening IP when serving; defaults to the Polaris route source IP",
+    )
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--serve", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--registration-port", type=registration_port, default=1)

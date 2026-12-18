@@ -47,6 +47,13 @@ class CacheObject:
         self.lock = threading.RLock()
         self.load_lock = asyncio.Lock()
         self.loading = False
+        # Agent catalog refresh health: consecutive failures or invalid responses
+        # mark the snapshot unavailable until the next successful refresh.
+        self.consecutive_failures = 0
+        self.consecutive_invalid = 0
+        self.unavailable_error_code = None
+        self.unavailable_message = ""
+        self.last_refresh_ok_at = 0.0
 
     def is_remote_updated(self) -> bool:
         """Report whether a remote discover response has replaced this snapshot."""
@@ -209,6 +216,21 @@ class LocalCache(BaseLocalRegistry):
         ))
 
     async def _load_value(self, service_key, cache_obj, use_discover_cache, timeout=None):
+        if service_key.event_type == EventType.AgentServices:
+            from ...pkg.flow import agent_discovery_flow
+            engine = self.init_ctx.value_ctx.get_value(context.ContextKeyEngine)
+            update_task = engine.update_task_set.get(service_key)
+            if update_task is None or update_task.cache_obj is not cache_obj:
+                interval = self.config.get_consumer().get_local_cache().service_refresh_interval
+                update_task = impl.ServiceUpdateTask(
+                    service_key, cache_obj, interval,
+                    int(time.time() * 1000),
+                )
+                engine.update_task_set[service_key] = update_task
+            await agent_discovery_flow.load_catalog(
+                self, engine, self.config, service_key, cache_obj, timeout=timeout,
+            )
+            return
         if service_key.event_type != EventType.Instance:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "only instance resources are cached")
         engine = self.init_ctx.value_ctx.get_value(context.ContextKeyEngine)
@@ -227,8 +249,9 @@ class LocalCache(BaseLocalRegistry):
             engine.update_task_set[service_key] = update_task
 
         req = InstanceDiscoverRequest(1, service_key.service, service_key.namespace)
+        persist = self.config.get_consumer().get_local_cache().is_persist_enable()
         old_value = cache_obj.value
-        if cache_obj.value is None:
+        if cache_obj.value is None and persist:
             disk = await load_file_cache(engine, req)
             if disk is not None:
                 disk_value = self._service_instances(disk, loaded_from_file=True)
@@ -265,7 +288,8 @@ class LocalCache(BaseLocalRegistry):
                         continue
                     else:
                         success_loaded = True
-                        engine.file_cache.save(req, ret)
+                        if persist:
+                            engine.file_cache.save(req, ret)
                         break
         except SDKError as error:
             if error.server_code == ServerCode.NotFoundService:
@@ -316,8 +340,47 @@ class LocalCache(BaseLocalRegistry):
         cached_object = self.service_map.get(service_key, None)
         if cached_object is None or cached_object.invalid or cached_object.value is None:
             return None
-
+        if hasattr(cached_object.value, "catalog_revision"):
+            return cached_object.value.catalog_revision
         return cached_object.value.revision
+
+    async def load_agent_services(self, namespace: str, scope: str, timeout=None):
+        """Load or refresh one Agent catalog snapshot into the local cache."""
+        service_key = ServiceEventKey(namespace, scope, EventType.AgentServices)
+        await self._load_instances(service_key, True, timeout)
+
+    def read_agent_services(self, namespace: str, scope: str):
+        """Return a copy of the local catalog snapshot, or None when it is not loaded.
+
+        Raises the recorded error while the snapshot is marked unavailable.
+        """
+        from ...pkg.flow import agent_discovery_flow
+        service_key = ServiceEventKey(namespace, scope, EventType.AgentServices)
+        with self._cache_lock:
+            cache_obj = self.service_map.get(service_key)
+            if cache_obj is None or cache_obj.invalid:
+                return None
+            value = cache_obj.get_value(True)
+        if value is None:
+            return None
+        error = agent_discovery_flow.catalog_unavailable_error(cache_obj)
+        if error is not None:
+            raise error
+        return value.copy()
+
+    def is_agent_services_remotely_updated(self, namespace: str, scope: str) -> bool:
+        service_key = ServiceEventKey(namespace, scope, EventType.AgentServices)
+        with self._cache_lock:
+            cache_obj = self.service_map.get(service_key)
+            return cache_obj is not None and cache_obj.remote_updated and cache_obj.value is not None
+
+    def is_agent_services_available(self, namespace: str, scope: str) -> bool:
+        service_key = ServiceEventKey(namespace, scope, EventType.AgentServices)
+        with self._cache_lock:
+            cache_obj = self.service_map.get(service_key)
+            if cache_obj is None or cache_obj.invalid or cache_obj.value is None:
+                return False
+            return cache_obj.unavailable_error_code is None
 
     def update_instances(self, update_request: ServiceUpdateRequest):
         """
@@ -367,18 +430,18 @@ class LocalCache(BaseLocalRegistry):
     def get_services(self):
         return self.services.copy()
 
-    def watch_service(self, namespace: str, service: str):
-        """Pin one instance resource so idle eviction does not remove it."""
-        service_key = ServiceEventKey(namespace, service, EventType.Instance)
+    def watch_service(self, namespace: str, service: str, event_type: int = EventType.Instance):
+        """Pin one resource so idle eviction does not remove it."""
+        service_key = ServiceEventKey(namespace, service, event_type)
         with self._cache_lock:
             self._watch_counts[service_key] = self._watch_counts.get(service_key, 0) + 1
             cache_obj = self.service_map.get(service_key)
             if cache_obj is not None:
                 cache_obj.get_value(True)
 
-    def unwatch_service(self, namespace: str, service: str):
+    def unwatch_service(self, namespace: str, service: str, event_type: int = EventType.Instance):
         """Release one watch reference; eviction starts from the release time."""
-        service_key = ServiceEventKey(namespace, service, EventType.Instance)
+        service_key = ServiceEventKey(namespace, service, event_type)
         with self._cache_lock:
             count = self._watch_counts.get(service_key, 0)
             if count <= 1:
@@ -394,7 +457,8 @@ class LocalCache(BaseLocalRegistry):
             return False
         if self._watch_counts.get(service_key, 0) > 0:
             return False
-        if (service_key.namespace, service_key.service) in self._system_services:
+        if (service_key.event_type == EventType.Instance
+                and (service_key.namespace, service_key.service) in self._system_services):
             return False
         expire_time = self.config.get_consumer().get_local_cache().service_expire_time
         return (now - cache_obj.last_visit_time) * 1000 >= expire_time

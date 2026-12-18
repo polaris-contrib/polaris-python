@@ -13,6 +13,13 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+from polaris.api.agent_discovery import (
+    AgentDiscoveryAPI,
+    create_agent_discovery_by_config,
+    create_agent_discovery_by_context,
+    create_agent_discovery_by_default_config_file,
+    create_agent_discovery_by_file,
+)
 from polaris.api.config import (
     SDKContext,
     init_context,
@@ -39,6 +46,7 @@ from polaris.pkg.model.error import ErrorCode, SDKError
 from polaris._version import __version__
 
 __all__ = [
+    "AgentDiscoveryAPI",
     "Configuration",
     "ConsumerAPI",
     "ServiceWatch",
@@ -56,6 +64,10 @@ __all__ = [
     "SDKEventType",
     "SkillAPI",
     "RegisterStatus",
+    "create_agent_discovery_by_config",
+    "create_agent_discovery_by_context",
+    "create_agent_discovery_by_default_config_file",
+    "create_agent_discovery_by_file",
     "create_skill_by_config",
     "create_skill_by_context",
     "create_skill_by_default_config_file",

@@ -15,6 +15,13 @@
 
 """Public Polaris SDK APIs."""
 
+from polaris.api.agent_discovery import (
+    AgentDiscoveryAPI,
+    create_agent_discovery_by_config,
+    create_agent_discovery_by_context,
+    create_agent_discovery_by_default_config_file,
+    create_agent_discovery_by_file,
+)
 from polaris.api.config import (
     SDKContext,
     init_context,
@@ -34,12 +41,17 @@ from polaris.api.skill import (
 )
 
 __all__ = [
+    "AgentDiscoveryAPI",
     "ConsumerAPI",
     "ServiceWatch",
     "LogOptions",
     "ProviderAPI",
     "SkillAPI",
     "SDKContext",
+    "create_agent_discovery_by_config",
+    "create_agent_discovery_by_context",
+    "create_agent_discovery_by_default_config_file",
+    "create_agent_discovery_by_file",
     "create_consumer_by_config",
     "create_consumer_by_file",
     "create_provider_by_config",

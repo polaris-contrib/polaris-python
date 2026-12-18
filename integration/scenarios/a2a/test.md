@@ -85,8 +85,9 @@ A2A SDK 或额外治理规则拉取。
 注册中心使用 offline:8091 的 RPC 替身，不向该地址建立真实连接。
 示例注册的是普通 Instance，不向 SDK 增加服务专用模型。
 服务 token 为测试值 `token`。离线 fixture 没有 `--host`、`--port` 或 `--service`，
-注册身份完全由卡片和 `--registration-port` 决定；公开示例使用 `--host` 和 `--port`
-确定业务监听地址，再据此生成卡片。
+注册身份完全由卡片和 `--registration-port` 决定；公开示例用 `--port` 指定业务端口，
+未传 `--host` 时通过 `get_local_host(--server 地址)` 获取到 Polaris 的路由源 IP
+并据此监听、生成卡片，显式 `--host` 可覆盖。
 
 ## 执行产物与解读
 
@@ -117,10 +118,11 @@ export POLARIS_TOKEN=<sdk-token>   # 注册中心要求接入鉴权时才需要
 
 步骤：
 
-1. 验证器在运行目录生成卡片模板。服务名使用上面的唯一值，接口 IP 为本机到
+1. 验证器在运行目录生成卡片模板。服务名使用上面的唯一值，接口 IP 使用本机到
    Polaris 的路由源 IP。`AgentCard.version` 使用本次执行时刻生成的 17 位
    毫秒时间戳，例如 `20261116173045123`。
-2. `main.py` 在 `--host <源 IP> --port 0` 上启动真实 Provider，把实际业务端口写入
+2. 验证器不传 `--host`；`main.py` 通过 `get_local_host(--server 地址)` 获取本机
+   到 Polaris 的路由源 IP，在 `--port 0` 上启动真实 Provider，把实际业务端口写入
    三个 interface URL，然后以 `service=AgentCard.name`、共享 IP、
    `registration_port=1`、`version=AgentCard.version` 和空 protocol 注册一个普通实例。
    注册实例的 `version` 必须与 AgentCard 中的 17 位时间戳完全一致。

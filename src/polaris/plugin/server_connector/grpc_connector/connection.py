@@ -58,6 +58,31 @@ _REQUEST_ID_SEEDS = {prefix: itertools.count(1) for prefix in set(_REQUEST_ID_PR
 REPORT_CLIENT_LOG_INTERVAL_SECONDS = 30 * 60
 
 
+def discover_status_error(exc: grpc.aio.AioRpcError) -> SDKError:
+    """Map one gRPC status failure of a discovery call to a stable SDK error."""
+    code = exc.code()
+    details = exc.details() or str(exc)
+    if code == grpc.StatusCode.UNIMPLEMENTED:
+        return SDKError(ErrorCode.ErrCodeAgentDiscoveryUnsupported,
+                        "server does not support Agent discovery")
+    if code in (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED):
+        return SDKError(ErrorCode.ErrCodeUnauthorized, "Agent discovery is not authorized")
+    if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
+        return SDKError(ErrorCode.ErrCodeRequestLimit,
+                        "Agent discovery request exceeded the server limit")
+    if code in (grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.OUT_OF_RANGE,
+                grpc.StatusCode.FAILED_PRECONDITION):
+        return SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
+                        "Agent discovery request was rejected")
+    if code == grpc.StatusCode.DEADLINE_EXCEEDED:
+        return SDKError(ErrorCode.ErrCodeAPITimeoutError, "Agent discovery server timed out")
+    if code == grpc.StatusCode.CANCELED:
+        return SDKError(ErrorCode.ErrCodeServerError, "Agent discovery was canceled by the server")
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return SDKError(ErrorCode.ErrCodeNetworkError, "Agent discovery stream was interrupted")
+    return SDKError(ErrorCode.ErrCodeServerError, f"Agent discovery failed: {details}")
+
+
 def _request_id(method: str) -> tuple[tuple[str, str], ...]:
     prefix = _REQUEST_ID_PREFIX.get(method)
     if prefix is None:
@@ -481,12 +506,106 @@ class GrpcConnection:
                     await asyncio.sleep(self.settings.retry_backoff_seconds)
             except grpc.aio.AioRpcError as exc:
                 if exc.code() not in self._RETRYABLE_STATUS:
-                    raise SDKError(ErrorCode.ErrCodeNetworkError, f"Polaris Discover failed: {exc}") from exc
+                    raise discover_status_error(exc) from exc
                 if not failing:
                     self.logger.warning("Discover on %s failed with %s; reconnecting", address, exc.code().name)
                     failing = True
                 self._address_index = (self._address_index + 1) % len(self._addresses)
                 await asyncio.sleep(self.settings.retry_backoff_seconds)
+
+    async def _discover_once_on(
+        self,
+        address: str,
+        request: request_pb2.DiscoverRequest,
+        timeout_seconds: float | None,
+        extra_metadata: tuple[tuple[str, str], ...] = (),
+    ) -> response_pb2.DiscoverResponse:
+        stub = await self._stub(address)
+        pending = request_pb2.DiscoverRequest()
+        pending.CopyFrom(request)
+        request_reader = None
+
+        async def requests() -> AsyncIterator[request_pb2.DiscoverRequest]:
+            nonlocal request_reader
+            request_reader = asyncio.current_task()
+            outgoing = request_pb2.DiscoverRequest()
+            outgoing.CopyFrom(pending)
+            yield outgoing
+
+        request_stream = requests()
+        stream = stub.Discover(
+            request_stream,
+            timeout=timeout_seconds,
+            metadata=_request_id("Discover") + tuple(extra_metadata) + self._metadata(),
+        )
+        try:
+            response = await anext(stream)
+            return response
+        finally:
+            cancel = getattr(stream, "cancel", None)
+            if cancel is not None:
+                cancel()
+            else:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+            if request_reader is not None and request_reader is not asyncio.current_task():
+                if not request_reader.done():
+                    request_reader.cancel()
+                await asyncio.gather(request_reader, return_exceptions=True)
+            await request_stream.aclose()
+
+    async def discover_once(
+        self,
+        request: request_pb2.DiscoverRequest,
+        timeout_seconds: float | None = None,
+        extra_metadata: tuple[tuple[str, str], ...] = (),
+    ) -> response_pb2.DiscoverResponse:
+        """Send one discovery request on an independent stream and read one response.
+
+        Only a connection failure before any response rotates to the next address;
+        a received business response is never re-sent.
+        """
+        if not self._addresses:
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "no Polaris server address configured")
+        if timeout_seconds is None:
+            timeout_seconds = self.settings.timeout_seconds
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        attempts = self.settings.retry_attempts + 1
+        last_error = None
+        for attempt in range(attempts):
+            if self._closed:
+                raise SDKError(ErrorCode.ErrCodeInvalidStateError, "gRPC connector has been closed")
+            address = self._addresses[self._address_index % len(self._addresses)]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SDKError(ErrorCode.ErrCodeAPITimeoutError,
+                               "Agent instance discovery timed out")
+            try:
+                async with asyncio.timeout(remaining):
+                    return await self._discover_once_on(
+                        address, request, remaining, extra_metadata,
+                    )
+            except StopAsyncIteration as exc:
+                raise SDKError(ErrorCode.ErrCodeInvalidResponse,
+                               "Agent instance discovery stream closed before returning a response") from exc
+            except TimeoutError as exc:
+                raise SDKError(ErrorCode.ErrCodeAPITimeoutError,
+                               "Agent instance discovery timed out") from exc
+            except grpc.aio.AioRpcError as exc:
+                last_error = exc
+                status_code = exc.code()
+                if status_code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                    raise SDKError(ErrorCode.ErrCodeAPITimeoutError,
+                                   "Agent instance discovery server timed out") from exc
+                if (status_code == grpc.StatusCode.UNAVAILABLE and attempt + 1 < attempts
+                        and time.monotonic() < deadline):
+                    self._address_index = (self._address_index + 1) % len(self._addresses)
+                    continue
+                raise discover_status_error(exc) from exc
+        if last_error is not None:
+            raise discover_status_error(last_error) from last_error
+        raise SDKError(ErrorCode.ErrCodeNetworkError, "Agent instance discovery failed")
 
     async def close(self) -> None:
         """Close every channel owned by this connection."""

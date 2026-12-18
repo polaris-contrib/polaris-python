@@ -671,6 +671,103 @@ def test_a2a_example_registers_card_generated_from_bound_port(
     assert set(output["endpoints"].values()) == {item["url"] for item in interfaces}
 
 
+def test_a2a_example_defaults_host_to_polaris_route_ip(tmp_path, monkeypatch):
+    from examples.a2a import main as example
+
+    calls = []
+    registered = {}
+    seen_addresses = []
+    started = {}
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def register(request):
+        calls.append("register")
+        registered["request"] = request
+        return SimpleNamespace(instance_id="generated-instance")
+
+    async def deregister(_request):
+        calls.append("deregister")
+
+    def node_for(request):
+        return SimpleNamespace(
+            get_id=lambda: "generated-instance",
+            get_metadata=lambda: dict(request.metadata),
+            get_version=lambda: request.version,
+            get_host=lambda: request.host,
+            get_port=lambda: request.port,
+            get_protocol=lambda: request.protocol,
+        )
+
+    async def discover(_request):
+        return SimpleNamespace(instances=[node_for(registered["request"])])
+
+    async def start_server(host, port):
+        started["host"] = host
+        started["port"] = port
+        return {example.AGENT_CARD_STATE: {}}, SimpleNamespace(cleanup=noop), 43210
+
+    class Context:
+        @staticmethod
+        def destroy():
+            calls.append("destroy")
+
+    provider = SimpleNamespace(
+        async_register_instance=register,
+        async_deregister_instance=deregister,
+    )
+    consumer = SimpleNamespace(async_get_all_instances=discover)
+    card = {
+        "name": "generated-agent",
+        "version": "1.0.0",
+        "supportedInterfaces": [],
+    }
+    card_path = tmp_path / "agent-card.json"
+    card_path.write_text(json.dumps(card), encoding="utf-8")
+    args = SimpleNamespace(
+        card=str(card_path),
+        a2a_version="1.0",
+        namespace="ns",
+        server="registry:8091,backup:8091",
+        token="",
+        registration_port=1,
+        duration=0,
+        keep_running=False,
+        serve=True,
+        host=None,
+        port=0,
+    )
+
+    def local_host(address):
+        seen_addresses.append(address)
+        return "10.6.85.49"
+
+    monkeypatch.setattr(example, "get_local_host", local_host)
+    monkeypatch.setattr(example, "start_a2a_server", start_server)
+    monkeypatch.setattr(example.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(example, "demo_backup_directory", lambda *_: tmp_path)
+    monkeypatch.setattr(example, "demo_log_options", lambda *_: None)
+    monkeypatch.setattr(
+        example, "init_context_by_config", lambda *_args, **_kwargs: Context(),
+    )
+    monkeypatch.setattr(example, "ProviderAPI", lambda _context: provider)
+    monkeypatch.setattr(example, "ConsumerAPI", lambda _context: consumer)
+
+    asyncio.run(asyncio.wait_for(example.run(args), timeout=5))
+
+    assert seen_addresses == ["registry:8091"]
+    assert started == {"host": "10.6.85.49", "port": 0}
+    request = registered["request"]
+    assert request.host == "10.6.85.49"
+    registered_card = json.loads(request.metadata["ai-agent-card"])
+    assert {
+        urlsplit(item["url"]).hostname
+        for item in registered_card["supportedInterfaces"]
+    } == {"10.6.85.49"}
+    assert calls == ["register", "deregister", "destroy"]
+
+
 def test_a2a_example_stop_cancels_inflight_discovery():
     from examples.a2a import main as example
 
