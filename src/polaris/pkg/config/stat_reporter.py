@@ -57,6 +57,9 @@ class PrometheusConfig:
     open_gzip: bool = False
     path_regex_list: list[str] = field(default_factory=list)
     override_host: str = ""
+    report_version: int = 1
+    interval: int = 15000
+    push_gateway_batch_semantics: bool = False
 
     def verify(self):
         if self.type not in ("pull", "push"):
@@ -65,6 +68,20 @@ class PrometheusConfig:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.path must be an absolute HTTP path")
         if type(self.push_interval) is not int or self.push_interval < 1000:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.pushInterval must be >= 1000ms")
+        if type(self.interval) is not int or self.interval < 1000:
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.interval must be >= 1000ms")
+        if type(self.report_version) is not int or self.report_version not in (1, 2):
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.reportVersion must be 1 or 2")
+        if type(self.push_gateway_batch_semantics) is not bool:
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig,
+                           "prometheus.pushGatewayBatchSemantics must be boolean")
+        if (self.type == "push" and self.report_version == 2
+                and not self.push_gateway_batch_semantics):
+            raise SDKError(
+                ErrorCode.ErrCodeAPIInvalidConfig,
+                "prometheus reportVersion 2 push mode requires pushGatewayBatchSemantics=true "
+                "for a Polaris Pushgateway with idempotent batch support",
+            )
         if type(self.open_gzip) is not bool:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.openGzip must be boolean")
         for key in ("address", "path_regex_list"):

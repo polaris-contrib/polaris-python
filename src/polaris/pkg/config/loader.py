@@ -123,7 +123,7 @@ _NESTED_TYPES = {
 }
 
 _DURATION_FIELDS = {
-    PrometheusConfig: {"push_interval"},
+    PrometheusConfig: {"push_interval", "interval"},
     PushGatewayEventConfig: {"push_interval", "retry_interval"},
     ProviderConfig: {"min_register_interval"},
     LosslessConfig: {"delay_register_interval", "health_check_interval"},

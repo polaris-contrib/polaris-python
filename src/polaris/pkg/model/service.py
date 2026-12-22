@@ -13,6 +13,7 @@
 # CONDITIONS OF ANY KIND, either express or implied. See the License for the
 # specific language governing permissions and limitations under the License.
 
+import math
 import time
 import threading
 from dataclasses import dataclass, field
@@ -700,7 +701,8 @@ class ServiceCallResult:
                  ret_code: int = None, delay: int = None, *, method: str = None,
                  caller_service: ServiceInfo = None, caller_ip: str = None, labels: str = None,
                  instance_type: str = InstanceType.MICROSERVICE, namespace: str = "",
-                 service: str = "", host: str = "", port: int = 0):
+                 service: str = "", host: str = "", port: int = 0, tool_name: str = "",
+                 http_status: int = 0, completed_at: float = None, delay_ns: int = None):
         self.called_instance = called_instance
         self.ret_status = ret_status
         self.ret_code = ret_code
@@ -711,6 +713,10 @@ class ServiceCallResult:
         self.labels = labels
         self.instance_type = instance_type
         self.namespace, self.service, self.host, self.port = namespace, service, host, port
+        self.tool_name = tool_name
+        self.http_status = http_status
+        self.completed_at = completed_at
+        self.delay_ns = delay_ns
 
     # 设置返回状态
     def set_ret_status(self, ret_status: int):
@@ -770,6 +776,34 @@ class ServiceCallResult:
         """Assign the invoked method or path."""
         self.method = method
 
+    def get_tool_name(self) -> str:
+        """Return the invoked MCP Tool name, or an empty string for other calls."""
+        return self.tool_name or ""
+
+    def set_tool_name(self, tool_name: str):
+        self.tool_name = tool_name
+
+    def get_http_status(self) -> int:
+        """Return the last actual HTTP status, or zero when no response was received."""
+        return self.http_status
+
+    def set_http_status(self, http_status: int):
+        self.http_status = http_status
+
+    def get_completed_at(self):
+        """Return the UTC completion time in Unix seconds, or None when missing."""
+        return self.completed_at
+
+    def set_completed_at(self, completed_at):
+        self.completed_at = completed_at
+
+    def get_delay_ns(self):
+        """Return the full logical-call duration in nanoseconds, or None when missing."""
+        return self.delay_ns
+
+    def set_delay_ns(self, delay_ns: int):
+        self.delay_ns = delay_ns
+
     def validate(self):
         if self.called_instance is not None and not isinstance(self.called_instance, Instance):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "called_instance must be an Instance")
@@ -790,9 +824,22 @@ class ServiceCallResult:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "ServiceCallResult: delay must be nonnegative ms")
         if self.ret_code is not None and type(self.ret_code) is not int:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "ServiceCallResult: retCode must be integer")
-        for key in ("method", "caller_ip", "labels"):
+        for key in ("method", "caller_ip", "labels", "tool_name"):
             if getattr(self, key) is not None and not isinstance(getattr(self, key), str):
                 raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, f"ServiceCallResult: {key} must be string")
+        if type(self.http_status) is not int or not 0 <= self.http_status <= 599:
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
+                           "ServiceCallResult: httpStatus must be an integer in 0..599")
+        if self.completed_at is not None and (
+                isinstance(self.completed_at, bool)
+                or not isinstance(self.completed_at, (int, float))
+                or not math.isfinite(self.completed_at)
+                or self.completed_at < 0):
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
+                           "ServiceCallResult: completedAt must be nonnegative Unix seconds")
+        if self.delay_ns is not None and (type(self.delay_ns) is not int or self.delay_ns < 0):
+            raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
+                           "ServiceCallResult: delayNs must be nonnegative nanoseconds")
         if self.caller_service is not None and not isinstance(self.caller_service, ServiceInfo):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "caller_service must be ServiceInfo")
         if self.called_instance is None and (type(self.port) is not int or not 0 <= self.port <= 65535):

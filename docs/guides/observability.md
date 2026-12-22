@@ -58,6 +58,46 @@ plugin:
 - `pathRegexList` 按顺序完整匹配 method，用正则文本生成低基数标签。
 - `openGzip` 控制 Push 请求是否 gzip。
 
+## MCP / Agent v2 指标
+
+`reportVersion: 2` 开启 v2 七项窗口指标（缺省仍为 `1`，v1 行为不变）：
+
+```yaml
+global:
+  statReporter:
+    enable: true
+    chain: [prometheus]
+    plugin:
+      prometheus:
+        type: pull                 # push 模式改为 push
+        reportVersion: 2
+        interval: 15s              # v2 窗口封存周期，最小 1 秒，默认 15 秒
+        # push 模式必须显式确认接收端支持幂等批次：
+        # pushGatewayBatchSemantics: true
+```
+
+v2 行为：
+
+- 七项指标为 `upstream_rq_total`、`upstream_rq_success`、`upstream_rq_4xx`、`upstream_rq_5xx`、
+  `upstream_rq_timeout`（窗口内有效调用耗时之和，小数毫秒）、`upstream_rq_max_timeout`、
+  `upstream_rq_min_timeout`。每个 `interval` 封存后重新开窗，无调用的分组不输出 0 序列。
+- 4xx/5xx 只按真实 HTTP 状态（`http_status` 在 400–499 / 500–599）计数；HTTP 200 下的
+  业务错误只影响 `upstream_rq_success`。`upstream_rq_max_timeout` / `upstream_rq_min_timeout`
+  仅在窗口内存在有效耗时样本时输出。
+- v2 标签在 v1 基础上新增 `callee_tool`（MCP Tool 名；Agent 与微服务为空串）；
+  Pull 样本的 `metric_name` 为指标族名称，并返回 `X-Polaris-Metrics-Window-ID` 响应头。
+  类型归一：`mcp` → `mcp`，`a2a`/`agent` → `agent`，其余（含 `langgraph`）→ `microservice`。
+- Pull v2 对所有 `ServiceCallResult` 生效。Push v2 只发送归一后为 `mcp` / `agent` 的调用：
+  按 `(callee_instance_type, UTC 完成分钟)` 封存不可变批次，发送到
+  `/metrics/job/polaris-client/callee_instance_type/<mcp|agent>`，请求头包括
+  `X-Polaris-Metrics-Version: 2`、`X-Polaris-Metrics-SDK-Context-ID`、
+  `X-Polaris-Metrics-Batch-ID`、`X-Polaris-Metrics-Completed-Minute`，正文去掉
+  `callee_instance_type` 与 `metric_name` 标签；普通微服务继续以 v1 路径
+  `/metrics/job/polaris-client/instance/<SDKContextID>` 推送。
+- Push v2 每种类型最多排队 64 个批次，队列满时回并到活动窗口等待下个周期；
+  批次请求超时 5 秒且不跟随重定向，仅 200/202 确认删除，其余可重试状态按 1–30 秒退避并用
+  相同批次号重试；关闭时在 5 秒预算内封存并尝试发送剩余批次。
+
 代码配置：
 
 ```python
@@ -140,9 +180,20 @@ consumer.update_service_call_result(ServiceCallResult(
 异步入口为 `async_update_service_call_result()`。
 `instance_type` 支持 `microservice`、`mcp`、`a2a` 和 `langgraph`。
 
+MCP / A2A v2 监控可选字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `tool_name` | MCP Tool 名（`params.name`），其他类型为空串。 |
+| `http_status` | 最后一次实际 Send / `tools/call` POST 的 HTTP 状态码；无响应为 `0`。 |
+| `completed_at` | 客户端判定完成的 UTC Unix 秒；用于 v2 Push 的 UTC 完成分钟。 |
+| `delay_ns` | 完整逻辑调用耗时（纳秒），v2 优先使用；未提供且 `delay` 有效时按 `delay * 1_000_000` 换算。 |
+
+v2 下 `ret_code` 约定：成功为 `0`，HTTP 4xx/5xx 为实际状态码，其余失败为 `-1`。
+
 ## 指标
 
-指标是周期 Gauge，不是累计 Counter：
+指标是周期 Gauge，不是累计 Counter。v1（默认 `reportVersion: 1`）：
 
 - `upstream_rq_total`
 - `upstream_rq_success`
@@ -150,7 +201,17 @@ consumer.update_service_call_result(ServiceCallResult(
 - `upstream_rq_max_timeout`
 - `upstream_rq_min_timeout`
 
-标签覆盖 callee、caller、method、instance type、结果码和用户 labels。
+v2（`reportVersion: 2`）使用七项窗口指标：
+
+- `upstream_rq_total`
+- `upstream_rq_success`
+- `upstream_rq_4xx`
+- `upstream_rq_5xx`
+- `upstream_rq_timeout`（窗口内有效耗时之和，小数毫秒）
+- `upstream_rq_max_timeout`
+- `upstream_rq_min_timeout`
+
+标签覆盖 callee、caller、method、`callee_tool`（v2）、instance type、结果码和用户 labels。
 缺失值为 `__NULL__`。高基数标签由应用控制。
 
 完整配置见 [configuration-reference.md](../config/configuration-reference.md)，

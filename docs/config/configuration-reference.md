@@ -102,6 +102,9 @@ Prometheus push 仅在插件自身 namespace/service 未成对配置时使用监
 | `plugin.prometheus.namespace` | string | `Polaris` | Pushgateway 服务发现命名空间。 |
 | `plugin.prometheus.service` | string | `polaris.pushgateway` | Pushgateway 服务发现服务名。 |
 | `plugin.prometheus.pushInterval` | duration，>=1s | `10s` | Push 周期。 |
+| `plugin.prometheus.reportVersion` | enum：`1`、`2` | `1` | 指标口径版本；`2` 开启 MCP/Agent v2 七项窗口指标。 |
+| `plugin.prometheus.interval` | duration，>=1s | `15s` | v2 窗口封存周期（Pull 快照刷新、Push 批次封存）。 |
+| `plugin.prometheus.pushGatewayBatchSemantics` | bool | `false` | 显式确认 Pushgateway 支持 v2 批次幂等；`type=push` 且 `reportVersion=2` 时必须为 `true`。 |
 | `plugin.prometheus.openGzip` | bool | `false` | Push 请求是否 gzip。 |
 | `plugin.prometheus.pathRegexList` | `list[regex]` | `[]` | 按顺序完整匹配 method，以正则文本作为低基数标签。 |
 | `plugin.prometheus.overrideHost` | string | `""` | 覆盖上报 host 标签。 |
