@@ -557,3 +557,55 @@ async def test_stop_discover_cancels_real_grpc_call_and_reopens_resource():
     finally:
         await connector.close()
         await server.stop(None)
+
+
+@pytest.mark.asyncio
+async def test_discover_once_reads_real_grpc_stream_one_response():
+    requests = []
+    stopped = asyncio.Event()
+
+    class Server(grpcapi_pb2_grpc.PolarisGRPCServicer):
+        async def Discover(self, request_stream, context):
+            del context
+            try:
+                async for request in request_stream:
+                    requests.append(request)
+                    response = response_pb2.DiscoverResponse(code={"value": 200000}, type=1)
+                    response.service.name.value = request.service.name.value
+                    response.service.namespace.value = request.service.namespace.value
+                    instance = response.instances.add()
+                    instance.id.value = "i-1"
+                    instance.namespace.value = request.service.namespace.value
+                    instance.service.value = request.service.name.value
+                    instance.host.value = "127.0.0.1"
+                    instance.port.value = 1
+                    instance.healthy.value = True
+                    yield response
+            finally:
+                stopped.set()
+
+    server = grpc.aio.server()
+    grpcapi_pb2_grpc.add_PolarisGRPCServicer_to_server(Server(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    config = Configuration()
+    config.set_default()
+    config.get_global().get_server_connector().addresses = [f"127.0.0.1:{port}"]
+    connector = GrpcConnector(InitContext(config=config))
+    try:
+        response = await connector.discover_once(
+            InstanceDiscoverRequest(1, "agent", "ns"),
+        )
+        assert response.type == 1
+        assert response.service.name.value == "agent"
+        assert response.service.namespace.value == "ns"
+        assert [instance.id.value for instance in response.instances] == ["i-1"]
+        assert len(requests) == 1
+        assert requests[0].type == 1
+        assert requests[0].service.name.value == "agent"
+        assert requests[0].service.namespace.value == "ns"
+        assert connector._streams == {}
+        assert await asyncio.wait_for(stopped.wait(), 3)
+    finally:
+        await connector.close()
+        await server.stop(None)

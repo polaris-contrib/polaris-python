@@ -42,6 +42,20 @@ from polaris.pkg.model.service import GetInstancesRequest, ServiceType
 from polaris.plugin.server_connector.grpc_connector.connection import GrpcConnection
 
 
+class AsyncIterableOnly:
+    """Expose __aiter__ without __anext__, matching grpc.aio.StreamStreamCall."""
+
+    def __init__(self, values):
+        self._values = values
+        self.cancelled = False
+
+    def __aiter__(self):
+        return self._values
+
+    def cancel(self):
+        self.cancelled = True
+
+
 class AgentStub:
     """Answer SERVICES catalog and INSTANCE one-shot discovery queries."""
 
@@ -51,6 +65,9 @@ class AgentStub:
         self.instance_handler = None
         self.closed_streams = 0
         self.metadata = {}
+        self.async_iterable_only = False
+        self.empty = False
+        self.last_stream = None
 
     def catalog(self, *handlers):
         self.catalog_handlers.extend(handlers)
@@ -62,6 +79,8 @@ class AgentStub:
         async def responses():
             async for request in requests:
                 self.calls.append((request.type, request, dict(metadata)))
+                if self.empty:
+                    return
                 if request.type == 6:
                     if not self.catalog_handlers:
                         raise AssertionError("unexpected catalog request")
@@ -85,7 +104,11 @@ class AgentStub:
                         outcome = await outcome
                     yield outcome
 
-        return responses()
+        stream = responses()
+        if self.async_iterable_only:
+            stream = AsyncIterableOnly(stream)
+        self.last_stream = stream
+        return stream
 
     def channel_close(self):
         pass
@@ -508,6 +531,42 @@ async def test_discover_agent_instances_sends_one_shot_request(agent_runtime):
     # One-shot queries never create persistent streams or shared instance cache entries.
     assert context.engine.svc_connector._streams == {}
     assert context.engine.registry.service_map == {}
+
+
+@pytest.mark.asyncio
+async def test_discover_agent_instances_accepts_async_iterable_only_stream(agent_runtime):
+    stubs, create, _ = agent_runtime
+    context = create()
+    stub = stubs[0]
+    stub.async_iterable_only = True
+    stub.instance_handler = lambda request: instance_response(instances=[agent_instance()])
+    api = AgentDiscoveryAPI(context)
+
+    response = await api.async_discover_agent_instances(
+        DiscoverAgentInstancesRequest("ns", "agent"),
+    )
+
+    assert [node.get_id() for node in response.instances] == ["i-1"]
+    assert stub.last_stream.cancelled is True
+    assert context.engine.svc_connector._streams == {}
+
+
+@pytest.mark.asyncio
+async def test_discover_agent_instances_rejects_empty_async_iterable_stream(agent_runtime):
+    stubs, create, _ = agent_runtime
+    context = create()
+    stub = stubs[0]
+    stub.async_iterable_only = True
+    stub.empty = True
+    api = AgentDiscoveryAPI(context)
+
+    with pytest.raises(SDKError) as error:
+        await api.async_discover_agent_instances(
+            DiscoverAgentInstancesRequest("ns", "agent"),
+        )
+
+    assert error.value.err_code == ErrorCode.ErrCodeInvalidResponse
+    assert stub.last_stream.cancelled is True
 
 
 @pytest.mark.asyncio

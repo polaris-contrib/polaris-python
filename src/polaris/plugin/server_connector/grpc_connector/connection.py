@@ -538,8 +538,10 @@ class GrpcConnection:
             timeout=timeout_seconds,
             metadata=_request_id("Discover") + tuple(extra_metadata) + self._metadata(),
         )
+        response_iterator = None
         try:
-            response = await anext(stream)
+            response_iterator = aiter(stream)
+            response = await anext(response_iterator)
             return response
         finally:
             cancel = getattr(stream, "cancel", None)
@@ -554,6 +556,10 @@ class GrpcConnection:
                     request_reader.cancel()
                 await asyncio.gather(request_reader, return_exceptions=True)
             await request_stream.aclose()
+            if response_iterator is not None:
+                close_iterator = getattr(response_iterator, "aclose", None)
+                if close_iterator is not None:
+                    await close_iterator()
 
     async def discover_once(
         self,
