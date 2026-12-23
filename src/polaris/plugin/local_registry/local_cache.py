@@ -50,7 +50,6 @@ class CacheObject:
         # Agent catalog refresh health: consecutive failures or invalid responses
         # mark the snapshot unavailable until the next successful refresh.
         self.consecutive_failures = 0
-        self.consecutive_invalid = 0
         self.unavailable_error_code = None
         self.unavailable_message = ""
         self.last_refresh_ok_at = 0.0
@@ -373,14 +372,6 @@ class LocalCache(BaseLocalRegistry):
         with self._cache_lock:
             cache_obj = self.service_map.get(service_key)
             return cache_obj is not None and cache_obj.remote_updated and cache_obj.value is not None
-
-    def is_agent_services_available(self, namespace: str, scope: str) -> bool:
-        service_key = ServiceEventKey(namespace, scope, EventType.AgentServices)
-        with self._cache_lock:
-            cache_obj = self.service_map.get(service_key)
-            if cache_obj is None or cache_obj.invalid or cache_obj.value is None:
-                return False
-            return cache_obj.unavailable_error_code is None
 
     def update_instances(self, update_request: ServiceUpdateRequest):
         """

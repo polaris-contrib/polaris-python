@@ -24,8 +24,11 @@ from dataclasses import dataclass, field
 
 from polarismesh_specification.api.v1.service_manage import response_pb2, service_pb2
 
+from polaris.api.log import get_logger
 from polaris.pkg.model.error import ErrorCode, SDKError, ServerCode, response_code, response_info
 from polaris.pkg.model.service import ServiceType
+
+logger = get_logger("cache")
 
 MAX_AGENT_CATALOG_SERVICES = 10000
 CONNECTOR_SCOPE_PREFIX = "connector-sha256-"
@@ -198,17 +201,27 @@ def parse_agent_services_response(
         raise SDKError(ErrorCode.ErrCodeRequestLimit,
                        "Agent catalog exceeds %d services" % max_services,
                        reason="catalog_too_large")
-    if raw_services and not revision:
+
+    # Type filtering happens on the server. An older server or a merged read can
+    # still carry other resource types, so drop them like cross-namespace
+    # exports and reject only a frame that carries no Agent entry at all.
+    agent_services = [item for item in raw_services
+                      if item.service_type == ServiceType.AI_AGENT]
+    dropped = len(raw_services) - len(agent_services)
+    if raw_services and not agent_services:
+        raise SDKError(ErrorCode.ErrCodeAgentDiscoveryUnsupported,
+                       "Agent discovery returned %d service(s) without the AI Agent type"
+                       % len(raw_services))
+    if agent_services and not revision:
         raise SDKError(ErrorCode.ErrCodeInvalidResponse,
                        "Agent discovery returned services without a catalog revision")
+    if dropped:
+        logger.info("Agent discovery dropped %d non-Agent service entries in namespace %s",
+                    dropped, namespace)
 
     services = []
     seen: dict[tuple[str, str], dict[str, str]] = {}
-    for service in raw_services:
-        if service.service_type != ServiceType.AI_AGENT:
-            raise SDKError(ErrorCode.ErrCodeAgentDiscoveryUnsupported,
-                           "Agent discovery returned service %r with type %s"
-                           % (service.name.value, service.service_type))
+    for service in agent_services:
         entry_namespace = service.namespace.value
         entry_name = service.name.value
         if not entry_namespace or not entry_name:

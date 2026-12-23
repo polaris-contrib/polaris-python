@@ -18,11 +18,14 @@
 import asyncio
 import hashlib
 import json
+import os
 import struct
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import grpc
 import pytest
 from polarismesh_specification.api.v1.service_manage import response_pb2, service_pb2
 
@@ -297,6 +300,12 @@ async def test_catalog_validation_rejects_non_agent_and_conflicting_entries():
         parse_agent_services_response(
             catalog_response(services=[{"name": "microservice", "service_type": 0}]), "ns")
     assert error.value.err_code == ErrorCode.ErrCodeAgentDiscoveryUnsupported
+    # A mixed frame keeps the Agent entries and drops the other resource types.
+    mixed = parse_agent_services_response(catalog_response(services=[
+        {"name": "agent"},
+        {"name": "microservice", "service_type": 0},
+    ]), "ns")
+    assert [item.name for item in mixed.services] == ["agent"]
     with pytest.raises(SDKError) as error:
         parse_agent_services_response(
             catalog_response(services=[
@@ -417,10 +426,44 @@ async def test_consecutive_invalid_catalogs_mark_unavailable(agent_runtime, monk
         monkeypatch.setattr(context.engine.svc_connector, "discover", invalid)
         task.last_update_time = 0
         await context.engine._run_async(context.engine.process_update_task(task))
-    assert task.cache_obj.consecutive_invalid == 3
+    assert task.cache_obj.consecutive_failures == 3
     with pytest.raises(SDKError) as error:
         await api.async_get_agent_services(GetAgentServicesRequest("ns"))
     assert error.value.err_code == ErrorCode.ErrCodeAgentDiscoveryUnsupported
+
+
+@pytest.mark.asyncio
+async def test_alternating_invalid_and_failed_refreshes_mark_unavailable(agent_runtime, monkeypatch):
+    stubs, create, _ = agent_runtime
+    context = create()
+    stub = stubs[0]
+    stub.catalog(catalog_response(revision="rev-1", services=[{"name": "a"}]))
+    api = AgentDiscoveryAPI(context)
+    await api.async_get_agent_services(GetAgentServicesRequest("ns"))
+    task = context.engine.update_task_set[ServiceEventKey(
+        "ns", scope_of(context), EventType.AgentServices)]
+    invalid = make_refresh(context, catalog_response(revision="rev-2", services=[
+        {"name": "a", "service_type": 0},
+    ]))
+    failing = make_refresh(context, SDKError(ErrorCode.ErrCodeNetworkError, "offline"))
+    for outcome in (invalid, failing, invalid):
+        monkeypatch.setattr(context.engine.svc_connector, "discover", outcome)
+        task.last_update_time = 0
+        await context.engine._run_async(context.engine.process_update_task(task))
+    assert task.cache_obj.consecutive_failures == 3
+    with pytest.raises(SDKError):
+        await api.async_get_agent_services(GetAgentServicesRequest("ns"))
+
+
+def test_instance_stream_keeps_legacy_status_mapping():
+    from polaris.pkg.model.agent_discovery import DISCOVER_TYPE_INSTANCE, DISCOVER_TYPE_SERVICES
+    from polaris.plugin.server_connector.grpc_connector import connection
+
+    denied = grpc.aio.AioRpcError(grpc.StatusCode.PERMISSION_DENIED, (), (), "denied")
+    instance = SimpleNamespace(type=DISCOVER_TYPE_INSTANCE)
+    catalog = SimpleNamespace(type=DISCOVER_TYPE_SERVICES)
+    assert connection.discover_stream_error(instance, denied).err_code == ErrorCode.ErrCodeNetworkError
+    assert connection.discover_stream_error(catalog, denied).err_code == ErrorCode.ErrCodeUnauthorized
 
 
 @pytest.mark.asyncio
@@ -485,6 +528,32 @@ async def test_persist_enable_false_skips_write_and_restore(agent_runtime):
     scope = scope_of(context)
     second = create(persist_enable=False, name="memory")
     assert second.engine.registry.read_agent_services("ns", scope) is None
+
+
+@pytest.mark.asyncio
+async def test_restore_ignores_other_scopes_and_removes_stale_backups(agent_runtime):
+    stubs, create, tmp_path = agent_runtime
+    context = create(persist_enable=True, name="persist")
+    stubs[0].catalog(catalog_response(revision="rev-1", services=[{"name": "agent"}]))
+    await AgentDiscoveryAPI(context).async_get_agent_services(GetAgentServicesRequest("ns"))
+    await asyncio.to_thread(context.engine.file_cache.queue.join)
+    persist_dir = tmp_path / "persist"
+    current = persist_dir / f"svc#ns#{scope_of(context)}#agent_services.json"
+    payload = current.read_text(encoding="utf-8")
+    fresh = persist_dir / "svc#ns#connector-sha256-other#agent_services.json"
+    stale = persist_dir / "svc#ns#connector-sha256-stale#agent_services.json"
+    fresh.write_text(payload, encoding="utf-8")
+    stale.write_text(payload, encoding="utf-8")
+    old = time.time() - 30 * 24 * 60 * 60
+    os.utime(stale, (old, old))
+
+    restored = create(persist_enable=True, name="persist")
+    registry = restored.engine.registry
+    assert registry.read_agent_services("ns", scope_of(restored)).catalog_revision == "rev-1"
+    assert registry.read_agent_services("ns", "connector-sha256-other") is None
+    assert registry.read_agent_services("ns", "connector-sha256-stale") is None
+    assert fresh.exists()
+    assert not stale.exists()
 
 
 @pytest.mark.asyncio

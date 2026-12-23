@@ -42,8 +42,8 @@ from polaris.pkg.model.service import InstancesResponse, ServiceInstances, Servi
 logger = get_logger("cache")
 
 CATALOG_FAILURE_THRESHOLD = 3
-_INVALID_CATALOG_CODES = (ErrorCode.ErrCodeInvalidResponse, ErrorCode.ErrCodeAgentDiscoveryUnsupported)
 _RETRYABLE_CATALOG_CODES = (ErrorCode.ErrCodeNetworkError, ErrorCode.ErrCodeAPITimeoutError)
+AGENT_CATALOG_BACKUP_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
 def is_persist_enabled(config) -> bool:
@@ -93,7 +93,6 @@ def catalog_unavailable_error(cache_obj) -> SDKError | None:
 
 def _mark_catalog_success(cache_obj, *, clear_cache_loaded: bool):
     cache_obj.consecutive_failures = 0
-    cache_obj.consecutive_invalid = 0
     cache_obj.unavailable_error_code = None
     cache_obj.unavailable_message = ""
     cache_obj.last_visit_time = time.monotonic()
@@ -107,17 +106,29 @@ def _mark_catalog_success(cache_obj, *, clear_cache_loaded: bool):
 
 
 def record_catalog_failure(cache_obj, error: SDKError):
-    """Count one failed or invalid refresh and mark the catalog unusable after 3 in a row."""
-    if error.err_code in _INVALID_CATALOG_CODES:
-        cache_obj.consecutive_invalid = getattr(cache_obj, "consecutive_invalid", 0) + 1
-        if cache_obj.consecutive_invalid >= CATALOG_FAILURE_THRESHOLD:
-            cache_obj.unavailable_error_code = error.err_code
-            cache_obj.unavailable_message = error.msg
-    else:
-        cache_obj.consecutive_failures = getattr(cache_obj, "consecutive_failures", 0) + 1
-        if cache_obj.consecutive_failures >= CATALOG_FAILURE_THRESHOLD:
-            cache_obj.unavailable_error_code = error.err_code
-            cache_obj.unavailable_message = error.msg
+    """Count one failed or invalid refresh and mark the catalog unusable after 3 in a row.
+
+    Invalid frames and transport failures share one counter: alternating between
+    them must not keep a stale snapshot readable forever.
+    """
+    cache_obj.consecutive_failures = getattr(cache_obj, "consecutive_failures", 0) + 1
+    if cache_obj.consecutive_failures >= CATALOG_FAILURE_THRESHOLD:
+        cache_obj.unavailable_error_code = error.err_code
+        cache_obj.unavailable_message = error.msg
+
+
+def _remove_stale_backup(path: str, now: float):
+    """Delete a catalog backup of another credential scope once it is stale."""
+    try:
+        if now - os.path.getmtime(path) < AGENT_CATALOG_BACKUP_MAX_AGE_SECONDS:
+            return
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        logger.warning("failed to remove stale Agent catalog backup %s: %s", path, error)
+        return
+    logger.info("removed stale Agent catalog backup %s", path)
 
 
 def _save_snapshot(engine, namespace: str, scope: str, snapshot: AgentServicesSnapshot):
@@ -310,6 +321,8 @@ def restore_persisted_agent_services(engine, registry, config):
     if not base_dir or not os.path.isdir(base_dir):
         return
     suffix = "#%s.json" % AGENT_SERVICES_FILE_TAG
+    current_scope = catalog_scope(config)
+    now = time.time()
     for name in list(os.listdir(base_dir)):
         if not name.startswith("svc#") or not name.endswith(suffix):
             continue
@@ -319,6 +332,11 @@ def restore_persisted_agent_services(engine, registry, config):
         namespace = unquote_plus(parts[1])
         scope = unquote_plus(parts[2])
         if not namespace or not scope:
+            continue
+        if scope != current_scope:
+            # Another credential scope cannot be read by this context; only age
+            # it out so rotated tokens do not grow the persist directory.
+            _remove_stale_backup(os.path.join(base_dir, name), now)
             continue
         request = catalog_backup_request(namespace, scope)
         try:

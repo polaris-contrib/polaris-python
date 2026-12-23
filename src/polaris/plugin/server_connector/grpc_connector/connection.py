@@ -83,6 +83,18 @@ def discover_status_error(exc: grpc.aio.AioRpcError) -> SDKError:
     return SDKError(ErrorCode.ErrCodeServerError, f"Agent discovery failed: {details}")
 
 
+def discover_stream_error(request, exc: grpc.aio.AioRpcError) -> SDKError:
+    """Map a persistent discovery stream failure.
+
+    Only Agent catalog streams (``SERVICES``) use the classified mapping. The
+    shared instance stream keeps its historical ``ErrCodeNetworkError`` so the
+    local cache retry behaviour does not change for existing users.
+    """
+    if request.type == request_pb2.DiscoverRequest.SERVICES:
+        return discover_status_error(exc)
+    return SDKError(ErrorCode.ErrCodeNetworkError, f"Polaris Discover failed: {exc}")
+
+
 def _request_id(method: str) -> tuple[tuple[str, str], ...]:
     prefix = _REQUEST_ID_PREFIX.get(method)
     if prefix is None:
@@ -506,7 +518,7 @@ class GrpcConnection:
                     await asyncio.sleep(self.settings.retry_backoff_seconds)
             except grpc.aio.AioRpcError as exc:
                 if exc.code() not in self._RETRYABLE_STATUS:
-                    raise discover_status_error(exc) from exc
+                    raise discover_stream_error(request, exc) from exc
                 if not failing:
                     self.logger.warning("Discover on %s failed with %s; reconnecting", address, exc.code().name)
                     failing = True
