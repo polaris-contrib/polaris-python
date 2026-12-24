@@ -117,19 +117,15 @@ def test_v2_config_validation_and_defaults():
     options = config.get_global().get_stat_reporter().get_prometheus()
     assert options.report_version == 2
     assert options.interval == 15000
-    assert options.push_gateway_batch_semantics is False
 
     defaults = Configuration()
     defaults.set_default()
     defaults.verify()
     options = defaults.get_global().get_stat_reporter().get_prometheus()
-    assert (options.report_version, options.interval, options.push_gateway_batch_semantics) == \
-        (1, 15000, False)
+    assert (options.report_version, options.interval) == (1, 15000)
 
     invalid = [
         {"reportVersion": 3}, {"reportVersion": True}, {"interval": "1ms"},
-        {"type": "push", "reportVersion": 2},
-        {"pushGatewayBatchSemantics": "yes"},
     ]
     for overrides in invalid:
         with pytest.raises(SDKError):
@@ -139,11 +135,10 @@ def test_v2_config_validation_and_defaults():
             config.verify()
 
     config = Configuration.from_dict({"global": {"statReporter": {"plugin": {
-        "prometheus": {"type": "push", "reportVersion": 2,
-                       "pushGatewayBatchSemantics": True}}}}}, apply_env=False)
+        "prometheus": {"type": "push", "reportVersion": 2}}}}}, apply_env=False)
     config.set_default()
     config.verify()
-    assert config.get_global().get_stat_reporter().get_prometheus().push_gateway_batch_semantics
+    assert config.get_global().get_stat_reporter().get_prometheus().report_version == 2
 
 
 def test_v2_pull_metrics_labels_and_decimal_delays():
@@ -363,7 +358,7 @@ async def test_v2_push_batch_protocol_retry_and_body_labels():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
 
-    stats = reporter(type="push", reportVersion=2, pushGatewayBatchSemantics=True,
+    stats = reporter(type="push", reportVersion=2,
                      address=[f"127.0.0.1:{port}"])
     stats.v2_push.initial_backoff = 0.01
     stats.v2_push.max_backoff = 0.05
@@ -424,7 +419,7 @@ async def test_v2_push_partitions_by_type_and_minute_and_keeps_microservice_v1()
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
 
-    stats = reporter(type="push", reportVersion=2, pushGatewayBatchSemantics=True,
+    stats = reporter(type="push", reportVersion=2,
                      address=[f"127.0.0.1:{port}"])
     stats.v2_push.initial_backoff = 0.01
     await stats.start(None)
@@ -477,7 +472,7 @@ async def test_v2_push_drops_non_retryable_4xx_and_does_not_follow_redirects():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
 
-    stats = reporter(type="push", reportVersion=2, pushGatewayBatchSemantics=True,
+    stats = reporter(type="push", reportVersion=2,
                      address=[f"127.0.0.1:{port}"])
     stats.v2_push.initial_backoff = 0.01
     await stats.start(None)
@@ -518,7 +513,7 @@ async def test_v2_push_redirect_is_not_followed():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
 
-    stats = reporter(type="push", reportVersion=2, pushGatewayBatchSemantics=True,
+    stats = reporter(type="push", reportVersion=2,
                      address=[f"127.0.0.1:{port}"])
     stats.v2_push.initial_backoff = 0.01
     stats.v2_push.max_backoff = 0.02
@@ -539,7 +534,7 @@ async def test_v2_push_redirect_is_not_followed():
 
 
 def test_v2_push_queue_full_merges_groups_back():
-    stats = reporter(type="push", reportVersion=2, pushGatewayBatchSemantics=True,
+    stats = reporter(type="push", reportVersion=2,
                      address=["127.0.0.1:9091"])
     stats.v2_push.queue_capacity = 1
     stats.report(call(tool_name="search", instance_type=MCP, method="tools/call",
@@ -570,7 +565,7 @@ async def test_v2_push_close_flushes_remaining_batches_within_budget():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
 
-    stats = reporter(type="push", reportVersion=2, pushGatewayBatchSemantics=True,
+    stats = reporter(type="push", reportVersion=2,
                      address=[f"127.0.0.1:{port}"])
     stats.v2_push.initial_backoff = 0.01
     stats.v2_push.shutdown_budget = 1.0

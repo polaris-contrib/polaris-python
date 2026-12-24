@@ -72,8 +72,6 @@ global:
         type: pull                 # push 模式改为 push
         reportVersion: 2
         interval: 15s              # v2 窗口封存周期，最小 1 秒，默认 15 秒
-        # push 模式必须显式确认接收端支持幂等批次：
-        # pushGatewayBatchSemantics: true
 ```
 
 v2 行为：
@@ -94,6 +92,7 @@ v2 行为：
   `X-Polaris-Metrics-Batch-ID`、`X-Polaris-Metrics-Completed-Minute`，正文去掉
   `callee_instance_type` 与 `metric_name` 标签；普通微服务继续以 v1 路径
   `/metrics/job/polaris-client/instance/<SDKContextID>` 推送。
+- SDK 将 HTTP 200/202 视为接收成功，持久化、跨副本去重和按完成分钟聚合由网关侧负责。
 - Push v2 每种类型最多排队 64 个批次，队列满时回并到活动窗口等待下个周期；
   批次请求超时 5 秒且不跟随重定向，仅 200/202 确认删除，其余可重试状态按 1–30 秒退避并用
   相同批次号重试；关闭时在 5 秒预算内封存并尝试发送剩余批次。
