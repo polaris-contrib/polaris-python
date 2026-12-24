@@ -28,7 +28,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from polaris.pkg.config.stat_reporter import AdminConfig, PrometheusConfig
+from polaris.pkg.config.stat_reporter import (
+    PROMETHEUS_V2_DURATION_FIELDS,
+    AdminConfig,
+    PrometheusConfig,
+)
 from polaris.pkg.config.event import PushGatewayEventConfig
 
 from polaris.pkg.config.api import (
@@ -123,7 +127,7 @@ _NESTED_TYPES = {
 }
 
 _DURATION_FIELDS = {
-    PrometheusConfig: {"push_interval", "interval"},
+    PrometheusConfig: {"push_interval", *PROMETHEUS_V2_DURATION_FIELDS},
     PushGatewayEventConfig: {"push_interval", "retry_interval"},
     ProviderConfig: {"min_register_interval"},
     LosslessConfig: {"delay_register_interval", "health_check_interval"},
@@ -228,13 +232,27 @@ def _build_object(cls: type, data: Mapping[str, Any], path: str) -> Any:
         )
 
     nested_types = _NESTED_TYPES.get(cls, {})
+    duration_fields = _DURATION_FIELDS.get(cls, set())
+    ignored_v2_durations = (
+        cls is PrometheusConfig
+        and values.get("report_version", 1) != 2
+    )
+    if ignored_v2_durations:
+        # v1 never reads these fields, so an ineffective v2 value must not
+        # prevent an otherwise valid v1 configuration from loading.
+        duration_fields = duration_fields - PROMETHEUS_V2_DURATION_FIELDS
     kwargs: dict[str, Any] = {}
     for key, value in values.items():
         nested_type = nested_types.get(key)
         if nested_type is not None:
             kwargs[key] = None if value is None else _build_object(nested_type, value, f"{path}.{key}")
-        elif key in _DURATION_FIELDS.get(cls, set()):
+        elif key in duration_fields:
             kwargs[key] = _duration_ms(value, f"{path}.{key}")
+        elif ignored_v2_durations and key in PROMETHEUS_V2_DURATION_FIELDS:
+            try:
+                kwargs[key] = _duration_ms(value, f"{path}.{key}")
+            except SDKError:
+                kwargs[key] = value
         else:
             kwargs[key] = value
 

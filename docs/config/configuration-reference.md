@@ -101,9 +101,16 @@ Prometheus push 仅在插件自身 namespace/service 未成对配置时使用监
 | `plugin.prometheus.address` | `list[string]` | `[]` | Pushgateway 地址；为空时先使用下方 namespace/service，未成对配置时使用 monitorCluster。 |
 | `plugin.prometheus.namespace` | string | `Polaris` | Pushgateway 服务发现命名空间。 |
 | `plugin.prometheus.service` | string | `polaris.pushgateway` | Pushgateway 服务发现服务名。 |
-| `plugin.prometheus.pushInterval` | duration，>=1s | `10s` | Push 周期。 |
+| `plugin.prometheus.pushInterval` | duration，>=1s | `10s` | v1 微服务 Push 周期；`reportVersion: 2` + `type: push` 时仍与 v2 `interval` 并存。 |
 | `plugin.prometheus.reportVersion` | enum：`1`、`2` | `1` | 指标口径版本；`2` 开启 MCP/Agent v2 七项窗口指标。 |
-| `plugin.prometheus.interval` | duration，>=1s | `15s` | v2 窗口封存周期（Pull 快照刷新、Push 批次封存）。 |
+| `plugin.prometheus.interval` | duration，>=1s | `30s` | v2 窗口封存周期（Pull 快照刷新、Push 批次封存）；仅 `reportVersion: 2` 校验和使用。Pull 抓取周期不得大于该值。 |
+| `plugin.prometheus.windowCapacity` | int，>0 | `1024` | v2 每种实例类型的活动分组容量。 |
+| `plugin.prometheus.pushQueueCapacity` | int，>0 | `64` | v2 Push 每种实例类型的批次队列容量。 |
+| `plugin.prometheus.pushRequestTimeout` | duration，>0 | `5s` | v2 Push 单次请求超时。 |
+| `plugin.prometheus.pushInitialBackoff` | duration，>=0 | `1s` | v2 Push 首次重试退避。 |
+| `plugin.prometheus.pushMaxBackoff` | duration，>=`pushInitialBackoff` | `30s` | v2 Push 最大重试退避。 |
+| `plugin.prometheus.pushMaxRetries` | int，>=0 | `8` | v2 Push 首次尝试失败后的最大重试次数；超限丢弃该批次并继续发送后续批次。 |
+| `plugin.prometheus.pushShutdownBudget` | duration，>=0 | `5s` | v2 Push 关闭阶段封存并发送剩余批次的预算。 |
 | `plugin.prometheus.openGzip` | bool | `false` | Push 请求是否 gzip。 |
 | `plugin.prometheus.pathRegexList` | `list[regex]` | `[]` | 按顺序完整匹配 method，以正则文本作为低基数标签。 |
 | `plugin.prometheus.overrideHost` | string | `""` | 覆盖上报 host 标签。 |

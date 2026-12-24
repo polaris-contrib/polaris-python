@@ -71,7 +71,7 @@ global:
       prometheus:
         type: pull                 # push 模式改为 push
         reportVersion: 2
-        interval: 15s              # v2 窗口封存周期，最小 1 秒，默认 15 秒
+        interval: 30s              # v2 窗口封存周期，最小 1 秒，默认 30 秒
 ```
 
 v2 行为：
@@ -84,8 +84,14 @@ v2 行为：
   仅在窗口内存在有效耗时样本时输出。
 - v2 标签在 v1 基础上新增 `callee_tool`（MCP Tool 名；Agent 与微服务为空串）；
   Pull 样本的 `metric_name` 为指标族名称，并返回 `X-Polaris-Metrics-Window-ID` 响应头。
-  类型归一：`mcp` → `mcp`，`a2a`/`agent` → `agent`，其余（含 `langgraph`）→ `microservice`。
-- Pull v2 对所有 `ServiceCallResult` 生效。Push v2 只发送归一后为 `mcp` / `agent` 的调用：
+  类型归一和 Push 路由由同一张映射表驱动：`mcp` → `mcp`，`a2a`/`agent` → `agent`，
+  `microservice` → `microservice`，`langgraph` 当前显式归一为 `microservice`；其他未知类型
+  不会被静默降级，v2 reporter 会在 `ServiceCallResult.validate()` 阶段拒绝并计数。
+- Pull v2 对所有 `ServiceCallResult` 生效，并完全替换 v1 Pull 序列；启动时会记录显式
+  warning。Pull 快照只保留最近一个已封存窗口，不补历史 0 值，因此抓取周期必须不大于
+  `interval`，否则中间窗口会被跳过且无法事后补回。响应正文和
+  `X-Polaris-Metrics-Window-ID` 由同一个快照锁原子返回。
+- Push v2 只发送归一后为 `mcp` / `agent` 的调用：
   按 `(callee_instance_type, UTC 完成分钟)` 封存不可变批次，发送到
   `/metrics/job/polaris-client/callee_instance_type/<mcp|agent>`，请求头包括
   `X-Polaris-Metrics-Version: 2`、`X-Polaris-Metrics-SDK-Context-ID`、
@@ -93,9 +99,26 @@ v2 行为：
   `callee_instance_type` 与 `metric_name` 标签；普通微服务继续以 v1 路径
   `/metrics/job/polaris-client/instance/<SDKContextID>` 推送。
 - SDK 将 HTTP 200/202 视为接收成功，持久化、跨副本去重和按完成分钟聚合由网关侧负责。
-- Push v2 每种类型最多排队 64 个批次，队列满时回并到活动窗口等待下个周期；
-  批次请求超时 5 秒且不跟随重定向，仅 200/202 确认删除，其余可重试状态按 1–30 秒退避并用
-  相同批次号重试；关闭时在 5 秒预算内封存并尝试发送剩余批次。
+- 每次发送尝试都会重新解析 Pushgateway 地址，保留显式地址列表和服务发现的负载均衡、
+  故障转移行为。批次请求超时 5 秒且不跟随重定向；可重试状态使用相同批次号按
+  1–30 秒指数退避，`pushMaxRetries` 默认 8 次，超限后丢弃该批次并继续发送队尾，
+  避免单个永久失败批次阻塞整条流水线。指数在计算前封顶，不会因长时间失败溢出。
+- Push v2 每种类型默认最多排队 64 个批次，队列满时先回并到活动窗口；若活动窗口也达到
+  `windowCapacity`，被丢弃的已封存分组和调用数会单独计数并告警，不再与 `observe()`
+  的单次观测丢弃混用。关闭时在 `pushShutdownBudget` 内封存并尝试发送剩余批次。
+- `interval` 只控制 v2 Pull 快照和 Push 批次封存；`pushInterval` 继续控制 v1 微服务
+  Push。`reportVersion: 2` + `type: push` 下两个周期同时生效。v1 不读取也不校验
+  v2 专属配置，配置一个不会生效的 v2 值不会阻止 v1 启动。
+- v2 reporter 在聚合前执行 `ServiceCallResult.validate()`；非法 `completed_at`、
+  `delay_ns`、`http_status`、类型等输入统一拒绝、计数并节流告警，不再静默兜底。
+  `ret_code` 由 SDK 按“成功 0、HTTP 4xx/5xx 为状态码、其他失败 -1”派生；调用方显式
+  传入不一致值时使用派生值，并记录 mismatch 计数和告警。
+- `delay_ns` 同时是 v1/v2 的权威耗时来源：v1 使用 `delay_ns // 1_000_000` 的整数毫秒，
+  v2 保留小数毫秒；未提供 `delay_ns` 时才回退到 `delay`。
+- reporter 自身导出 `polaris_stat_reporter_v2_*` Gauge，包括活动分组、观测丢弃、
+  merge-back 丢弃、无效结果、retCode mismatch、Push 投递/拒绝/重试耗尽/队列深度、
+  未送达批次和当前容量/退避配置。Pull 模式随 `/metrics` 输出，Push 模式随 v1
+  Pushgateway 路径输出，不混入 v2 Agent/MCP 批次正文。
 
 代码配置：
 
@@ -103,6 +126,15 @@ v2 行为：
 settings = config.get_global().get_stat_reporter().get_prometheus()
 settings.type = "push"
 settings.address = ["pushgateway.example.com:9091"]
+settings.report_version = 2
+settings.interval = 30000
+settings.window_capacity = 1024
+settings.push_queue_capacity = 64
+settings.push_request_timeout = 5000
+settings.push_initial_backoff = 1000
+settings.push_max_backoff = 30000
+settings.push_max_retries = 8
+settings.push_shutdown_budget = 5000
 settings.push_interval = 10000
 settings.open_gzip = True
 ```
@@ -185,10 +217,11 @@ MCP / A2A v2 监控可选字段：
 | --- | --- |
 | `tool_name` | MCP Tool 名（`params.name`），其他类型为空串。 |
 | `http_status` | 最后一次实际 Send / `tools/call` POST 的 HTTP 状态码；无响应为 `0`。 |
-| `completed_at` | 客户端判定完成的 UTC Unix 秒；用于 v2 Push 的 UTC 完成分钟。 |
-| `delay_ns` | 完整逻辑调用耗时（纳秒），v2 优先使用；未提供且 `delay` 有效时按 `delay * 1_000_000` 换算。 |
+| `completed_at` | 客户端判定完成的 UTC Unix 秒；用于 v2 Push 的 UTC 完成分钟。缺省时使用当前时间，非法值会被拒绝。 |
+| `delay_ns` | 完整逻辑调用耗时（纳秒），同时作为 v1/v2 的权威来源；v1 向下取整为毫秒，v2 保留小数毫秒。未提供时才按 `delay * 1_000_000` 换算。 |
 
-v2 下 `ret_code` 约定：成功为 `0`，HTTP 4xx/5xx 为实际状态码，其余失败为 `-1`。
+v2 下 `ret_code` 由 SDK 派生：成功为 `0`，HTTP 4xx/5xx 为实际状态码，其余失败为 `-1`。
+调用方传入的 `ret_code` 与派生值不一致时不会进入指标标签，reporter 会记录 mismatch。
 
 ## 指标
 
@@ -212,6 +245,9 @@ v2（`reportVersion: 2`）使用七项窗口指标：
 
 标签覆盖 callee、caller、method、`callee_tool`（v2）、instance type、结果码和用户 labels。
 缺失值为 `__NULL__`。高基数标签由应用控制。
+
+`polaris_stat_reporter_v2_*` 是 reporter 自监控指标，不属于七项业务调用指标；按
+`callee_instance_type` 过滤业务序列时不会混入这些 Gauge。
 
 完整配置见 [configuration-reference.md](../config/configuration-reference.md)，
 运行示例见 [examples/monitoring](../../examples/monitoring/README-zh.md)。

@@ -82,6 +82,7 @@ def test_java_period_gauges_labels_regex_and_idle_cleanup():
     InstanceType.MICROSERVICE,
     InstanceType.MCP,
     InstanceType.A2A,
+    InstanceType.AGENT,
     InstanceType.LANGGRAPH,
 ])
 def test_service_call_result_accepts_supported_instance_types(instance_type):

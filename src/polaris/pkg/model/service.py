@@ -683,6 +683,7 @@ class InstanceType:
     MICROSERVICE = "microservice"
     MCP = "mcp"
     A2A = "a2a"
+    AGENT = "agent"
     LANGGRAPH = "langgraph"
 
 
@@ -758,6 +759,17 @@ class ServiceCallResult:
     def get_delay(self) -> int:
         return self.delay
 
+    def get_delay_ms(self) -> int:
+        """Return the metric delay in whole milliseconds.
+
+        ``delay_ns`` is authoritative when present so v1 and v2 metrics use
+        the same duration source. v1 keeps integer milliseconds while v2 can
+        export the additional sub-millisecond precision.
+        """
+        if type(self.delay_ns) is int and self.delay_ns >= 0:
+            return self.delay_ns // 1_000_000
+        return self.delay
+
     # 设置时延
     def set_delay(self, delay: int):
         self.delay = delay
@@ -817,6 +829,7 @@ class ServiceCallResult:
             InstanceType.MICROSERVICE,
             InstanceType.MCP,
             InstanceType.A2A,
+            InstanceType.AGENT,
             InstanceType.LANGGRAPH,
         ):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "ServiceCallResult: invalid instanceType")
