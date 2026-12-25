@@ -19,13 +19,19 @@ import asyncio
 import math
 import time
 from collections import deque
-from threading import RLock
+from threading import Lock, RLock
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from aiohttp import ClientTimeout
-from prometheus_client import CollectorRegistry, Gauge, generate_latest
+from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 
-from polaris.pkg.model.service import InstanceType, RetStatus
+from polaris.pkg.model.service import (
+    MAX_COMPLETED_AT_SECONDS,
+    MAX_DELAY_MILLISECONDS,
+    MAX_DELAY_NANOSECONDS,
+    InstanceType,
+    RetStatus,
+)
 
 NULL = "__NULL__"
 V2_INSTANCE_TYPE_AGENT = "agent"
@@ -162,12 +168,11 @@ def build_v2_labels(result, default_ip=None):
 
 
 def _valid_unix_seconds(value) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(value)
-        and value >= 0
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return 0 <= value <= MAX_COMPLETED_AT_SECONDS
+    return math.isfinite(value) and 0 <= value <= MAX_COMPLETED_AT_SECONDS
 
 
 def v2_completed_minute(completed_at, now=None):
@@ -184,14 +189,14 @@ def v2_duration_ns(result):
     """Return a valid duration sample in nanoseconds, or None when missing."""
     delay_ns = result.delay_ns
     if delay_ns is not None:
-        if type(delay_ns) is int and delay_ns >= 0:
+        if type(delay_ns) is int and 0 <= delay_ns <= MAX_DELAY_NANOSECONDS:
             return delay_ns
-        raise ValueError("delay_ns must be nonnegative integer nanoseconds")
+        raise ValueError("delay_ns must be nonnegative integer nanoseconds within the supported bound")
     delay = result.delay
     if delay is not None:
-        if type(delay) is int and delay >= 0:
+        if type(delay) is int and 0 <= delay <= MAX_DELAY_MILLISECONDS:
             return delay * 1_000_000
-        raise ValueError("delay must be nonnegative integer milliseconds")
+        raise ValueError("delay must be nonnegative integer milliseconds within the supported bound")
     return None
 
 
@@ -331,14 +336,21 @@ class V2WindowAggregator:
                 existing.add(group)
         return dropped_groups, dropped_calls
 
-    def active_count(self) -> int:
+    def active_count(self, instance_type=None) -> int:
         with self.lock:
-            return len(self.windows)
+            if instance_type is None:
+                return len(self.windows)
+            return self.counts.get(instance_type, 0)
+
+    def active_counts(self) -> dict:
+        with self.lock:
+            return dict(self.counts)
 
     def stats(self) -> dict:
         with self.lock:
             return {
                 "active_groups": len(self.windows),
+                "active_groups_by_type": dict(self.counts),
                 "dropped_observations": self.dropped,
                 "merge_back_dropped_groups": self.merge_back_dropped_groups,
                 "merge_back_dropped_calls": self.merge_back_dropped_calls,
@@ -359,28 +371,53 @@ class V2PullExporter:
         self.exported = {}
         self.started_at_ns = time.time_ns()
         self.generation = 0
+        self.skipped_groups = 0
 
     def apply(self, groups) -> int:
         skipped = 0
         with self.lock:
-            self.generation += 1
             current = {}
+            failed_labels = set()
+            applied_groups = 0
             for group in groups:
-                label_values = tuple(group.labels[name]
-                                     for name in V2_BASE_LABELS)
-                for name, value in group.values().items():
-                    values_with_name = label_values + (name,)
+                try:
+                    label_values = tuple(group.labels[name]
+                                         for name in V2_BASE_LABELS)
+                    children = []
+                    for name, value in group.values().items():
+                        values_with_name = label_values + (name,)
+                        children.append((
+                            name,
+                            values_with_name,
+                            self.gauges[name].labels(*values_with_name),
+                            value,
+                        ))
+                    for _, _, child, value in children:
+                        child.set(value)
+                except Exception:
+                    skipped += 1
                     try:
-                        self.gauges[name].labels(*values_with_name).set(value)
+                        failed_labels.add(tuple(group.labels[name]
+                                                for name in V2_BASE_LABELS))
                     except Exception:
-                        skipped += 1
-                        continue
+                        pass
+                    continue
+                for name, values_with_name, _, _ in children:
                     current[(name, values_with_name)] = values_with_name
+                applied_groups += 1
+            if groups and applied_groups == 0:
+                self.skipped_groups += skipped
+                return skipped
             for key, values_with_name in list(self.exported.items()):
                 if key in current:
                     continue
+                if values_with_name[:-1] in failed_labels:
+                    current[key] = values_with_name
+                    continue
                 self.gauges[key[0]].remove(*values_with_name)
             self.exported = current
+            self.generation += 1
+            self.skipped_groups += skipped
         return skipped
 
     def render(self):
@@ -412,21 +449,24 @@ def encode_v2_push_body(groups) -> bytes:
     return generate_latest(registry)
 
 
-V2_SELF_METRIC_HELP = {
+V2_SELF_GAUGE_HELP = {
     "polaris_stat_reporter_v2_active_groups": "active v2 metric groups",
-    "polaris_stat_reporter_v2_dropped_observations": "observations dropped at window capacity",
-    "polaris_stat_reporter_v2_merge_back_dropped_groups": "sealed groups dropped while merging back",
-    "polaris_stat_reporter_v2_merge_back_dropped_calls": "calls in sealed groups dropped while merging back",
-    "polaris_stat_reporter_v2_invalid_results": "results rejected by v2 validation",
-    "polaris_stat_reporter_v2_ret_code_mismatches": "supplied result codes replaced by the v2 rule",
-    "polaris_stat_reporter_v2_push_delivered_batches": "v2 Push batches accepted by the gateway",
-    "polaris_stat_reporter_v2_push_rejected_batches": "v2 Push batches rejected without retry",
-    "polaris_stat_reporter_v2_push_retry_exhausted_batches": "v2 Push batches dropped after retry exhaustion",
-    "polaris_stat_reporter_v2_push_retries": "v2 Push retry attempts scheduled",
-    "polaris_stat_reporter_v2_push_queue_full_merges": "partitions merged back because a Push queue was full",
-    "polaris_stat_reporter_v2_push_undelivered_batches": "v2 Push batches left after shutdown",
     "polaris_stat_reporter_v2_window_capacity": "configured active-group capacity",
     "polaris_stat_reporter_v2_interval_seconds": "configured v2 window interval",
+}
+V2_SELF_COUNTER_HELP = {
+    "polaris_stat_reporter_v2_dropped_observations_total":
+        "observations dropped at window capacity",
+    "polaris_stat_reporter_v2_merge_back_dropped_groups_total":
+        "sealed groups dropped while merging back",
+    "polaris_stat_reporter_v2_merge_back_dropped_calls_total":
+        "calls in sealed groups dropped while merging back",
+    "polaris_stat_reporter_v2_invalid_results_total":
+        "results rejected by v2 validation",
+    "polaris_stat_reporter_v2_ret_code_mismatches_total":
+        "supplied result codes replaced by the v2 rule",
+}
+V2_PUSH_SELF_GAUGE_HELP = {
     "polaris_stat_reporter_v2_push_queue_capacity": "configured Push queue capacity",
     "polaris_stat_reporter_v2_push_request_timeout_seconds": "configured Push request timeout",
     "polaris_stat_reporter_v2_push_initial_backoff_seconds": "configured initial Push backoff",
@@ -434,63 +474,157 @@ V2_SELF_METRIC_HELP = {
     "polaris_stat_reporter_v2_push_max_retries": "configured retries after the initial Push attempt",
     "polaris_stat_reporter_v2_push_shutdown_budget_seconds": "configured shutdown flush budget",
 }
+V2_PUSH_SELF_COUNTER_HELP = {
+    "polaris_stat_reporter_v2_push_delivered_batches_total":
+        "v2 Push batches accepted by the gateway",
+    "polaris_stat_reporter_v2_push_rejected_batches_total":
+        "v2 Push batches rejected without retry",
+    "polaris_stat_reporter_v2_push_retry_exhausted_batches_total":
+        "v2 Push batches dropped after runtime retry exhaustion",
+    "polaris_stat_reporter_v2_push_retries_total":
+        "v2 Push retry attempts scheduled",
+    "polaris_stat_reporter_v2_push_queue_full_merges_total":
+        "partitions merged back because a Push queue was full",
+    "polaris_stat_reporter_v2_push_undelivered_batches_total":
+        "v2 Push batches left after shutdown",
+}
+V2_SELF_METRIC_HELP = {
+    **V2_SELF_GAUGE_HELP,
+    **V2_SELF_COUNTER_HELP,
+    **V2_PUSH_SELF_GAUGE_HELP,
+    **V2_PUSH_SELF_COUNTER_HELP,
+}
+V2_PULL_SELF_SERIES_COUNT = (
+    len(V2_SELF_GAUGE_HELP) + 2 * len(V2_SELF_COUNTER_HELP)
+)
+V2_PUSH_SELF_SERIES_COUNT = (
+    V2_PULL_SELF_SERIES_COUNT
+    + len(V2_PUSH_SELF_GAUGE_HELP)
+    + 2 * len(V2_PUSH_SELF_COUNTER_HELP)
+    + len(V2_PUSH_INSTANCE_TYPES)
+)
 
 
 class V2SelfMetrics:
-    """Expose v2 reporter health without changing the call-metric contract."""
+    """Expose v2 reporter health in an isolated self-metrics registry."""
 
-    def __init__(self, registry):
+    def __init__(self, *, push_enabled=False):
+        self.registry = CollectorRegistry()
+        self.push_enabled = push_enabled
         self.gauges = {
-            name: Gauge(name, description, registry=registry)
-            for name, description in V2_SELF_METRIC_HELP.items()
+            name: Gauge(name, description, registry=self.registry)
+            for name, description in V2_SELF_GAUGE_HELP.items()
         }
-        self.queue_depth = Gauge(
-            "polaris_stat_reporter_v2_push_queue_depth",
-            "queued v2 Push batches by instance type",
-            ("instance_type",),
-            registry=registry,
-        )
+        self.counters = {
+            name: Counter(name, description, registry=self.registry)
+            for name, description in V2_SELF_COUNTER_HELP.items()
+        }
+        self.queue_depth = None
+        if push_enabled:
+            self.gauges.update({
+                name: Gauge(name, description, registry=self.registry)
+                for name, description in V2_PUSH_SELF_GAUGE_HELP.items()
+            })
+            self.counters.update({
+                name: Counter(name, description, registry=self.registry)
+                for name, description in V2_PUSH_SELF_COUNTER_HELP.items()
+            })
+            self.queue_depth = Gauge(
+                "polaris_stat_reporter_v2_push_queue_depth",
+                "queued v2 Push batches by instance type",
+                ("instance_type",),
+                registry=self.registry,
+            )
+        self._last_counters = {name: 0 for name in self.counters}
+
+    def _inc_counter(self, name, value):
+        target = max(0, int(value))
+        previous = self._last_counters.get(name, 0)
+        if target > previous:
+            self.counters[name].inc(target - previous)
+            self._last_counters[name] = target
 
     def update(self, *, aggregator, push, invalid_results, ret_code_mismatches, config):
-        values = {
-            "polaris_stat_reporter_v2_active_groups": aggregator.active_count(),
-            "polaris_stat_reporter_v2_dropped_observations": aggregator.dropped,
-            "polaris_stat_reporter_v2_merge_back_dropped_groups":
-                aggregator.merge_back_dropped_groups,
-            "polaris_stat_reporter_v2_merge_back_dropped_calls":
-                aggregator.merge_back_dropped_calls,
-            "polaris_stat_reporter_v2_invalid_results": invalid_results,
-            "polaris_stat_reporter_v2_ret_code_mismatches": ret_code_mismatches,
-            "polaris_stat_reporter_v2_push_delivered_batches":
-                push.delivered if push is not None else 0,
-            "polaris_stat_reporter_v2_push_rejected_batches":
-                push.rejected if push is not None else 0,
-            "polaris_stat_reporter_v2_push_retry_exhausted_batches":
-                push.retry_exhausted if push is not None else 0,
-            "polaris_stat_reporter_v2_push_retries":
-                push.retries if push is not None else 0,
-            "polaris_stat_reporter_v2_push_queue_full_merges":
-                push.queue_full_merges if push is not None else 0,
-            "polaris_stat_reporter_v2_push_undelivered_batches":
-                push.undelivered_on_close if push is not None else 0,
-            "polaris_stat_reporter_v2_window_capacity": config.window_capacity,
-            "polaris_stat_reporter_v2_interval_seconds": config.interval / 1000,
-            "polaris_stat_reporter_v2_push_queue_capacity": config.push_queue_capacity,
-            "polaris_stat_reporter_v2_push_request_timeout_seconds":
-                config.push_request_timeout / 1000,
-            "polaris_stat_reporter_v2_push_initial_backoff_seconds":
-                config.push_initial_backoff / 1000,
-            "polaris_stat_reporter_v2_push_max_backoff_seconds":
-                config.push_max_backoff / 1000,
-            "polaris_stat_reporter_v2_push_max_retries": config.push_max_retries,
-            "polaris_stat_reporter_v2_push_shutdown_budget_seconds":
-                config.push_shutdown_budget / 1000,
+        aggregate_stats = aggregator.stats()
+        self.gauges["polaris_stat_reporter_v2_active_groups"].set(
+            aggregate_stats["active_groups"])
+        self.gauges["polaris_stat_reporter_v2_window_capacity"].set(
+            config.window_capacity)
+        self.gauges["polaris_stat_reporter_v2_interval_seconds"].set(
+            config.interval / 1000)
+        self._inc_counter(
+            "polaris_stat_reporter_v2_dropped_observations_total",
+            aggregate_stats["dropped_observations"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_merge_back_dropped_groups_total",
+            aggregate_stats["merge_back_dropped_groups"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_merge_back_dropped_calls_total",
+            aggregate_stats["merge_back_dropped_calls"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_invalid_results_total",
+            invalid_results,
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_ret_code_mismatches_total",
+            ret_code_mismatches,
+        )
+        if not self.push_enabled:
+            return
+        push_stats = push.stats() if push is not None else {
+            "delivered": 0,
+            "rejected": 0,
+            "retry_exhausted": 0,
+            "retries": 0,
+            "queue_full_merges": 0,
+            "undelivered_on_close": 0,
+            "queue_depth": {name: 0 for name in V2_PUSH_INSTANCE_TYPES},
         }
-        for name, value in values.items():
-            self.gauges[name].set(value)
+        self.gauges["polaris_stat_reporter_v2_push_queue_capacity"].set(
+            config.push_queue_capacity)
+        self.gauges["polaris_stat_reporter_v2_push_request_timeout_seconds"].set(
+            config.push_request_timeout / 1000)
+        self.gauges["polaris_stat_reporter_v2_push_initial_backoff_seconds"].set(
+            config.push_initial_backoff / 1000)
+        self.gauges["polaris_stat_reporter_v2_push_max_backoff_seconds"].set(
+            config.push_max_backoff / 1000)
+        self.gauges["polaris_stat_reporter_v2_push_max_retries"].set(
+            config.push_max_retries)
+        self.gauges["polaris_stat_reporter_v2_push_shutdown_budget_seconds"].set(
+            config.push_shutdown_budget / 1000)
+        self._inc_counter(
+            "polaris_stat_reporter_v2_push_delivered_batches_total",
+            push_stats["delivered"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_push_rejected_batches_total",
+            push_stats["rejected"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_push_retry_exhausted_batches_total",
+            push_stats["retry_exhausted"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_push_retries_total",
+            push_stats["retries"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_push_queue_full_merges_total",
+            push_stats["queue_full_merges"],
+        )
+        self._inc_counter(
+            "polaris_stat_reporter_v2_push_undelivered_batches_total",
+            push_stats["undelivered_on_close"],
+        )
         for instance_type in V2_PUSH_INSTANCE_TYPES:
-            queue = push.queues.get(instance_type) if push is not None else None
-            self.queue_depth.labels(instance_type).set(len(queue) if queue else 0)
+            self.queue_depth.labels(instance_type).set(
+                push_stats["queue_depth"].get(instance_type, 0))
+
+    def render(self):
+        return generate_latest(self.registry)
 
 
 class V2PushBatch:
@@ -533,6 +667,7 @@ class V2PushManager:
         self._closed = False
         self._sequence = 0
         self._last_warn = {}
+        self._stats_lock = Lock()
         self.logger = logger or reporter.logger
         self._address_provider = address_provider or reporter._address
         self._target_builder = target_builder or self._default_target_url
@@ -544,6 +679,8 @@ class V2PushManager:
         self.retry_exhausted = 0
         self.queue_full_merges = 0
         self.undelivered_on_close = 0
+        self.encode_failed_groups = 0
+        self.encode_failed_calls = 0
 
     @property
     def started(self) -> bool:
@@ -563,28 +700,33 @@ class V2PushManager:
         """Count one failed attempt and report whether another retry is allowed."""
         batch.attempts += 1
         if batch.attempts > self.max_retries:
-            self.retry_exhausted += 1
+            with self._stats_lock:
+                self.retry_exhausted += 1
             self._log_throttled(
                 ("retry-exhausted", instance_type),
                 "[metrics][push-v2] dropped batch=%s type=%s after %d failed attempts",
                 batch.batch_id, instance_type, batch.attempts,
             )
             return False
-        self.retries += 1
+        with self._stats_lock:
+            self.retries += 1
         return True
 
     def stats(self) -> dict:
-        return {
-            "delivered": self.delivered,
-            "rejected": self.rejected,
-            "retries": self.retries,
-            "retry_exhausted": self.retry_exhausted,
-            "queue_full_merges": self.queue_full_merges,
-            "undelivered_on_close": self.undelivered_on_close,
-            "queue_depth": {
-                name: len(queue) for name, queue in self.queues.items()
-            },
-        }
+        with self._stats_lock:
+            return {
+                "delivered": self.delivered,
+                "rejected": self.rejected,
+                "retries": self.retries,
+                "retry_exhausted": self.retry_exhausted,
+                "queue_full_merges": self.queue_full_merges,
+                "undelivered_on_close": self.undelivered_on_close,
+                "encode_failed_groups": self.encode_failed_groups,
+                "encode_failed_calls": self.encode_failed_calls,
+                "queue_depth": {
+                    name: len(queue) for name, queue in self.queues.items()
+                },
+            }
 
     async def start(self):
         if self._started or self._closed:
@@ -626,8 +768,11 @@ class V2PushManager:
                     dropped_groups, dropped_calls,
                 )
                 continue
-            if not force and len(queue) >= self.queue_capacity:
-                self.queue_full_merges += 1
+            with self._stats_lock:
+                queue_full = not force and len(queue) >= self.queue_capacity
+                if queue_full:
+                    self.queue_full_merges += 1
+            if queue_full:
                 dropped_groups, dropped_calls = self.aggregator.merge_back(members)
                 self._log_throttled(
                     ("queue-full", instance_type),
@@ -641,13 +786,30 @@ class V2PushManager:
                         dropped_groups, dropped_calls, instance_type,
                     )
                 continue
+            try:
+                body = encode_v2_push_body(members)
+            except Exception as error:
+                dropped_groups, dropped_calls = self.aggregator.merge_back(members)
+                failed_calls = sum(group.total for group in members)
+                with self._stats_lock:
+                    self.encode_failed_groups += len(members)
+                    self.encode_failed_calls += failed_calls
+                self._log_throttled(
+                    ("encode-failed", instance_type),
+                    "[metrics][push-v2] encode failed; mergedBack=%d droppedGroups=%d "
+                    "droppedCalls=%d failedGroups=%d failedCalls=%d type=%s: %s",
+                    len(members) - dropped_groups, dropped_groups, dropped_calls,
+                    len(members), failed_calls, instance_type, error,
+                )
+                continue
             self._sequence += 1
             batch = V2PushBatch(
                 instance_type, minute,
                 f"{self.started_at_ns}-{self._sequence}",
-                encode_v2_push_body(members),
+                body,
             )
-            queue.append(batch)
+            with self._stats_lock:
+                queue.append(batch)
             self.wake[instance_type].set()
             enqueued += 1
         return enqueued
@@ -666,18 +828,21 @@ class V2PushManager:
             batch = queue[0]
             outcome = await self._send_batch(batch)
             if outcome == "ok":
-                queue.popleft()
-                self.delivered += 1
+                with self._stats_lock:
+                    queue.popleft()
+                    self.delivered += 1
                 self.logger.debug(
                     "[metrics][push-v2] delivered batch=%s type=%s minute=%d",
                     batch.batch_id, instance_type, batch.minute,
                 )
             elif outcome == "drop":
-                queue.popleft()
-                self.rejected += 1
+                with self._stats_lock:
+                    queue.popleft()
+                    self.rejected += 1
             else:
                 if not self._record_retry(batch, instance_type):
-                    queue.popleft()
+                    with self._stats_lock:
+                        queue.popleft()
                     continue
                 await asyncio.sleep(self._retry_delay(batch.attempts))
 
@@ -787,13 +952,14 @@ class V2PushManager:
         return "retry"
 
     def _finish_close(self):
-        undelivered = sum(len(queue) for queue in self.queues.values())
-        self.undelivered_on_close = undelivered
-        active = self.aggregator.active_count()
-        if undelivered or active:
+        with self._stats_lock:
+            undelivered = sum(len(queue) for queue in self.queues.values())
+            self.undelivered_on_close = undelivered
+        active_by_type = self.aggregator.active_counts()
+        if undelivered or any(active_by_type.values()):
             self.logger.warning(
-                "[metrics][push-v2] shutdown incomplete batches=%d activeGroups=%d",
-                undelivered, active,
+                "[metrics][push-v2] shutdown incomplete batches=%d activeGroups=%s",
+                undelivered, active_by_type,
             )
         else:
             self.logger.debug("[metrics][push-v2] shutdown complete")
@@ -832,16 +998,18 @@ class V2PushManager:
                 batch = queue[0]
                 outcome = await self._send_batch(batch, timeout=remaining)
                 if outcome == "ok":
-                    queue.popleft()
-                    self.delivered += 1
-                elif outcome == "drop":
-                    queue.popleft()
-                    self.rejected += 1
-                else:
-                    if self._record_retry(batch, instance_type):
-                        pending = True
-                    else:
+                    with self._stats_lock:
                         queue.popleft()
+                        self.delivered += 1
+                elif outcome == "drop":
+                    with self._stats_lock:
+                        queue.popleft()
+                        self.rejected += 1
+                else:
+                    # Shutdown retries are bounded by the flush budget, not by
+                    # the runtime retry counter. Remaining batches are reported
+                    # separately as undelivered instead of retry_exhausted.
+                    pending = True
             if not pending:
                 break
             remaining = deadline - loop.time()

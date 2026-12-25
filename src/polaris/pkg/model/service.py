@@ -687,6 +687,19 @@ class InstanceType:
     LANGGRAPH = "langgraph"
 
 
+MAX_COMPLETED_AT_SECONDS = 253402300799
+MAX_DELAY_MILLISECONDS = 10 * 365 * 24 * 60 * 60 * 1000
+MAX_DELAY_NANOSECONDS = MAX_DELAY_MILLISECONDS * 1_000_000
+
+
+def _valid_unix_seconds(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return 0 <= value <= MAX_COMPLETED_AT_SECONDS
+    return math.isfinite(value) and 0 <= value <= MAX_COMPLETED_AT_SECONDS
+
+
 class APICallResult:
     def __init__(self, api_name: str, ret_status: int, ret_code: int, delay: int):
         self.api_name = api_name
@@ -759,17 +772,6 @@ class ServiceCallResult:
     def get_delay(self) -> int:
         return self.delay
 
-    def get_delay_ms(self) -> int:
-        """Return the metric delay in whole milliseconds.
-
-        ``delay_ns`` is authoritative when present so v1 and v2 metrics use
-        the same duration source. v1 keeps integer milliseconds while v2 can
-        export the additional sub-millisecond precision.
-        """
-        if type(self.delay_ns) is int and self.delay_ns >= 0:
-            return self.delay_ns // 1_000_000
-        return self.delay
-
     # 设置时延
     def set_delay(self, delay: int):
         self.delay = delay
@@ -833,8 +835,13 @@ class ServiceCallResult:
             InstanceType.LANGGRAPH,
         ):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "ServiceCallResult: invalid instanceType")
-        if self.delay is not None and (type(self.delay) is not int or self.delay < 0):
-            raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "ServiceCallResult: delay must be nonnegative ms")
+        if self.delay is not None and (
+                type(self.delay) is not int
+                or not 0 <= self.delay <= MAX_DELAY_MILLISECONDS):
+            raise SDKError(
+                ErrorCode.ErrCodeAPIInvalidArgument,
+                "ServiceCallResult: delay must be nonnegative ms within the supported bound",
+            )
         if self.ret_code is not None and type(self.ret_code) is not int:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "ServiceCallResult: retCode must be integer")
         for key in ("method", "caller_ip", "labels", "tool_name"):
@@ -843,16 +850,14 @@ class ServiceCallResult:
         if type(self.http_status) is not int or not 0 <= self.http_status <= 599:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
                            "ServiceCallResult: httpStatus must be an integer in 0..599")
-        if self.completed_at is not None and (
-                isinstance(self.completed_at, bool)
-                or not isinstance(self.completed_at, (int, float))
-                or not math.isfinite(self.completed_at)
-                or self.completed_at < 0):
+        if self.completed_at is not None and not _valid_unix_seconds(self.completed_at):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
                            "ServiceCallResult: completedAt must be nonnegative Unix seconds")
-        if self.delay_ns is not None and (type(self.delay_ns) is not int or self.delay_ns < 0):
+        if self.delay_ns is not None and (
+                type(self.delay_ns) is not int
+                or not 0 <= self.delay_ns <= MAX_DELAY_NANOSECONDS):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument,
-                           "ServiceCallResult: delayNs must be nonnegative nanoseconds")
+                           "ServiceCallResult: delayNs must be nonnegative nanoseconds within the supported bound")
         if self.caller_service is not None and not isinstance(self.caller_service, ServiceInfo):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidArgument, "caller_service must be ServiceInfo")
         if self.called_instance is None and (type(self.port) is not int or not 0 <= self.port <= 65535):

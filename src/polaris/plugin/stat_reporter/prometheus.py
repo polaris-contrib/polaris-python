@@ -29,7 +29,7 @@ from prometheus_client.exposition import CONTENT_TYPE_LATEST
 
 from polaris.pkg.model.error import ErrorCode, SDKError
 from polaris.pkg.config import stat_reporter as stat_reporter_config
-from polaris.pkg.model.service import GetOneInstanceRequest, InstanceType, RetStatus
+from polaris.pkg.model.service import GetOneInstanceRequest, RetStatus
 from polaris.plugin_manager import PluginType, register_plugin
 from .base import BaseStatReporter
 from .v2 import (
@@ -127,7 +127,7 @@ class PrometheusReporter(BaseStatReporter):
                     logger=self.logger,
                 )
             self.v2_self = V2SelfMetrics(
-                self.v2_pull.registry if self.v2_pull is not None else self.registry
+                push_enabled=self.v2_push is not None,
             )
 
     @property
@@ -143,7 +143,7 @@ class PrometheusReporter(BaseStatReporter):
     def _report_v2(self, result):
         try:
             result.validate()
-        except SDKError as error:
+        except (SDKError, ValueError, OverflowError) as error:
             self.v2_invalid_results += 1
             self._log_v2_drop(f"invalid result: {error}", key="invalid-result")
             return
@@ -163,22 +163,28 @@ class PrometheusReporter(BaseStatReporter):
             return
         try:
             observed = self.v2_aggregator.observe(result, labels)
-        except ValueError as error:
+        except (ValueError, OverflowError) as error:
             self.v2_invalid_results += 1
             self._log_v2_drop(f"invalid result: {error}", key="invalid-result")
             return
         if not observed:
-            self._log_v2_drop("active group capacity reached")
+            self._log_v2_drop(
+                "active group capacity reached",
+                key="capacity",
+                instance_type=labels["callee_instance_type"],
+            )
 
-    def _log_v2_drop(self, reason, key=None):
+    def _log_v2_drop(self, reason, key=None, instance_type=None):
         now = time.monotonic()
         log_key = key or reason
         if now - self._v2_last_drop_log.get(log_key, 0.0) >= 30.0:
             self._v2_last_drop_log[log_key] = now
+            active_by_type = self.v2_aggregator.active_counts()
             self.logger.warning(
-                "[metrics][v2] dropped observation reason=%s activeGroups=%d dropped=%d "
+                "[metrics][v2] dropped observation reason=%s instanceType=%s "
+                "activeGroups=%s dropped=%d "
                 "mergeBackDroppedGroups=%d mergeBackDroppedCalls=%d invalidResults=%d",
-                reason, self.v2_aggregator.active_count(), self.v2_aggregator.dropped,
+                reason, instance_type or "", active_by_type, self.v2_aggregator.dropped,
                 self.v2_aggregator.merge_back_dropped_groups,
                 self.v2_aggregator.merge_back_dropped_calls,
                 self.v2_invalid_results,
@@ -192,10 +198,6 @@ class PrometheusReporter(BaseStatReporter):
             self._report_v2(result)
             return
         method = result.method
-        if (result.instance_type == InstanceType.MCP and result.tool_name
-                and (not method or method == "tools/call")):
-            # v1 keeps the historical callee_method=<tool name> convention.
-            method = result.tool_name
         if method:
             for pattern in self.config.path_regex_list:
                 if re.fullmatch(pattern, method):
@@ -211,8 +213,7 @@ class PrometheusReporter(BaseStatReporter):
                   caller.get_namespace() if caller else None,
                   caller.get_service() if caller else None, ip)
         key = tuple(NULL if item is None else str(item) for item in labels)
-        delay_ms = result.get_delay_ms()
-        delay = delay_ms or 0
+        delay = result.delay or 0
         success = int(result.ret_status == RetStatus.RetSuccess)
         with self.lock:
             period = self.period + int(self.pushing)
@@ -223,7 +224,7 @@ class PrometheusReporter(BaseStatReporter):
                 values = existing[1]
                 values[0] += 1
                 values[1] += success
-                if delay_ms is not None:
+                if result.delay is not None:
                     values[2] += delay
                     values[3] = max(values[3], delay)
                     values[4] = min(values[4], delay)
@@ -267,6 +268,11 @@ class PrometheusReporter(BaseStatReporter):
         """Seal the current v2 window and publish its Pull snapshot."""
         groups = self.v2_aggregator.seal()
         skipped = self.v2_pull.apply(groups) if self.v2_pull is not None else 0
+        if skipped:
+            self._log_v2_drop(
+                f"pull snapshot skipped {skipped} groups; prior snapshot preserved",
+                key="apply-skip",
+            )
         self.logger.debug(
             "[metrics][pull-v2] aggregate completed groups=%d skipped=%d dropped=%d "
             "mergeBackDroppedGroups=%d mergeBackDroppedCalls=%d",
@@ -291,7 +297,7 @@ class PrometheusReporter(BaseStatReporter):
         """Return the current exported Prometheus text without advancing the period."""
         self._update_v2_self_metrics()
         if self.v2_pull is not None:
-            data = self.v2_pull.render()
+            data = self.v2_self.render() + self.v2_pull.render()
             self.logger.debug(
                 "[metrics][pull] render completed v2 generation=%d groups=%d bytes=%d",
                 self.v2_pull.generation, self.v2_aggregator.active_count(), len(data),
@@ -304,6 +310,11 @@ class PrometheusReporter(BaseStatReporter):
                 self.config.type, self.period, len(self.values), len(data),
             )
             return data
+
+    def render_v2_self_metrics(self) -> bytes:
+        """Return self-observability metrics from their isolated registry."""
+        self._update_v2_self_metrics()
+        return self.v2_self.render() if self.v2_self is not None else b""
 
     def meta_info(self):
         """Advertise the pull endpoint in the SDK client report, never in push mode."""
@@ -389,7 +400,9 @@ class PrometheusReporter(BaseStatReporter):
     async def _metrics(self, request):
         if self.v2_pull is not None:
             self._update_v2_self_metrics()
-            data, window_id = self.v2_pull.snapshot()
+            self_body = self.v2_self.render()
+            call_body, window_id = self.v2_pull.snapshot()
+            data = self_body + call_body
         else:
             data = self.render()
             window_id = ""
@@ -554,7 +567,17 @@ class PrometheusReporter(BaseStatReporter):
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
-        if self.v2_push is not None and self.started:
+        if self.v2_pull is not None and self.v2_aggregator.active_count() > 0:
+            try:
+                groups, skipped = self.aggregate_v2()
+                self.logger.info(
+                    "[metrics][pull-v2] close published final window groups=%d skipped=%d",
+                    groups, skipped,
+                )
+            except Exception as error:
+                self.logger.warning(
+                    "[metrics][pull-v2] final close aggregate failed: %s", error)
+        if self.v2_push is not None:
             try:
                 await self.v2_push.close()
             except Exception as error:

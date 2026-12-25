@@ -29,7 +29,9 @@ from typing import Any
 
 import yaml
 from polaris.pkg.config.stat_reporter import (
+    PROMETHEUS_V2_FIELDS,
     PROMETHEUS_V2_DURATION_FIELDS,
+    PROMETHEUS_V2_INT_FIELDS,
     AdminConfig,
     PrometheusConfig,
 )
@@ -201,6 +203,22 @@ def _duration_ms(value: Any, path: str) -> int:
     )
 
 
+def _ignored_v2_value(key: str, value: Any):
+    """Normalize an unused v2 field for v1, falling back to its default."""
+    if type(value) is int and not isinstance(value, bool):
+        return value
+    if key in PROMETHEUS_V2_DURATION_FIELDS:
+        try:
+            return _duration_ms(value, f"prometheus.{key}")
+        except SDKError:
+            return getattr(PrometheusConfig, key)
+    if key in PROMETHEUS_V2_INT_FIELDS and isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[+-]?\d+", text):
+            return int(text)
+    return getattr(PrometheusConfig, key)
+
+
 def _expand_environment(value: Any, env: Mapping[str, str]) -> Any:
     if isinstance(value, str):
         def replace(match: re.Match) -> str:
@@ -233,11 +251,14 @@ def _build_object(cls: type, data: Mapping[str, Any], path: str) -> Any:
 
     nested_types = _NESTED_TYPES.get(cls, {})
     duration_fields = _DURATION_FIELDS.get(cls, set())
-    ignored_v2_durations = (
+    report_version = values.get("report_version", 1)
+    if isinstance(report_version, str) and re.fullmatch(r"[+-]?\d+", report_version.strip()):
+        report_version = int(report_version)
+    ignored_v2_fields = (
         cls is PrometheusConfig
-        and values.get("report_version", 1) != 2
+        and report_version != 2
     )
-    if ignored_v2_durations:
+    if ignored_v2_fields:
         # v1 never reads these fields, so an ineffective v2 value must not
         # prevent an otherwise valid v1 configuration from loading.
         duration_fields = duration_fields - PROMETHEUS_V2_DURATION_FIELDS
@@ -246,13 +267,10 @@ def _build_object(cls: type, data: Mapping[str, Any], path: str) -> Any:
         nested_type = nested_types.get(key)
         if nested_type is not None:
             kwargs[key] = None if value is None else _build_object(nested_type, value, f"{path}.{key}")
+        elif ignored_v2_fields and key in PROMETHEUS_V2_FIELDS:
+            kwargs[key] = _ignored_v2_value(key, value)
         elif key in duration_fields:
             kwargs[key] = _duration_ms(value, f"{path}.{key}")
-        elif ignored_v2_durations and key in PROMETHEUS_V2_DURATION_FIELDS:
-            try:
-                kwargs[key] = _duration_ms(value, f"{path}.{key}")
-            except SDKError:
-                kwargs[key] = value
         else:
             kwargs[key] = value
 
@@ -388,6 +406,32 @@ def apply_environment(data: Mapping[str, Any] | None = None,
     stat_chain = value("POLARIS_STAT_REPORTER_CHAIN")
     if stat_chain:
         _set_nested(result, ("global_config", "stat_reporter", "chain"), _as_list(stat_chain))
+    prometheus_path = ("global_config", "stat_reporter", "plugin", "prometheus")
+    stat_type = value("POLARIS_STAT_REPORTER_TYPE")
+    if stat_type:
+        _set_nested(result, (*prometheus_path, "type"), stat_type)
+    report_version = value("POLARIS_STAT_REPORTER_REPORT_VERSION")
+    if report_version:
+        _set_nested(result, (*prometheus_path, "report_version"),
+                    _as_int(report_version, "POLARIS_STAT_REPORTER_REPORT_VERSION"))
+    for env_name, key in (
+        ("POLARIS_STAT_REPORTER_INTERVAL", "interval"),
+        ("POLARIS_STAT_REPORTER_PUSH_REQUEST_TIMEOUT", "push_request_timeout"),
+        ("POLARIS_STAT_REPORTER_PUSH_INITIAL_BACKOFF", "push_initial_backoff"),
+        ("POLARIS_STAT_REPORTER_PUSH_MAX_BACKOFF", "push_max_backoff"),
+        ("POLARIS_STAT_REPORTER_PUSH_SHUTDOWN_BUDGET", "push_shutdown_budget"),
+    ):
+        configured = value(env_name)
+        if configured:
+            _set_nested(result, (*prometheus_path, key), configured)
+    for env_name, key in (
+        ("POLARIS_STAT_REPORTER_WINDOW_CAPACITY", "window_capacity"),
+        ("POLARIS_STAT_REPORTER_PUSH_QUEUE_CAPACITY", "push_queue_capacity"),
+        ("POLARIS_STAT_REPORTER_PUSH_MAX_RETRIES", "push_max_retries"),
+    ):
+        configured = value(env_name)
+        if configured:
+            _set_nested(result, (*prometheus_path, key), _as_int(configured, env_name))
     return result
 
 

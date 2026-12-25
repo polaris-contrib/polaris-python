@@ -30,6 +30,22 @@ PROMETHEUS_V2_DURATION_FIELDS = frozenset({
     "push_max_backoff",
     "push_shutdown_budget",
 })
+PROMETHEUS_V2_INT_FIELDS = frozenset({
+    "window_capacity",
+    "push_queue_capacity",
+    "push_max_retries",
+})
+PROMETHEUS_V2_FIELDS = PROMETHEUS_V2_DURATION_FIELDS | PROMETHEUS_V2_INT_FIELDS
+
+
+def _coerce_int(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[+-]?\d+", text):
+            return int(text)
+    return value
 
 
 class AdminConfig:
@@ -82,6 +98,7 @@ class PrometheusConfig:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.path must be an absolute HTTP path")
         if type(self.push_interval) is not int or self.push_interval < 1000:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.pushInterval must be >= 1000ms")
+        self.report_version = _coerce_int(self.report_version)
         if type(self.report_version) is not int or self.report_version not in (1, 2):
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, "prometheus.reportVersion must be 1 or 2")
         if self.report_version == 2:
@@ -110,6 +127,9 @@ class PrometheusConfig:
             raise SDKError(ErrorCode.ErrCodeAPIInvalidConfig, f"Invalid prometheus pathRegexList: {error}") from error
 
     def _verify_v2(self):
+        self.window_capacity = _coerce_int(self.window_capacity)
+        self.push_queue_capacity = _coerce_int(self.push_queue_capacity)
+        self.push_max_retries = _coerce_int(self.push_max_retries)
         positive = {
             "windowCapacity": self.window_capacity,
             "pushQueueCapacity": self.push_queue_capacity,

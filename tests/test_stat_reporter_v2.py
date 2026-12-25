@@ -25,14 +25,29 @@ from aiohttp import ClientSession, web
 from prometheus_client.parser import text_string_to_metric_families
 
 from polaris import Configuration
+from polaris.pkg.config.loader import _build_object, build_configuration
+from polaris.pkg.config.stat_reporter import PrometheusConfig
 from polaris.pkg.model.context import new_value_context
 from polaris.pkg.model.error import SDKError
-from polaris.pkg.model.service import InstanceType, RetStatus, ServiceCallResult, ServiceInfo
+from polaris.pkg.model.service import (
+    MAX_COMPLETED_AT_SECONDS,
+    MAX_DELAY_MILLISECONDS,
+    MAX_DELAY_NANOSECONDS,
+    InstanceType,
+    RetStatus,
+    ServiceCallResult,
+    ServiceInfo,
+)
 from polaris.plugin.stat_reporter.prometheus import PrometheusReporter
 from polaris.plugin.stat_reporter.v2 import (
+    NULL,
     V2_METRICS,
+    V2_PULL_SELF_SERIES_COUNT,
+    V2_PUSH_SELF_SERIES_COUNT,
+    V2_SELF_COUNTER_HELP,
+    V2_SELF_GAUGE_HELP,
     V2PushBatch,
-    V2_SELF_METRIC_HELP,
+    V2Group,
     V2WindowAggregator,
     build_v2_labels,
     normalize_v2_instance_type,
@@ -68,6 +83,7 @@ def call(delay=12, **kwargs):
 
 
 def samples(data, names=None):
+    """Parse samples; Pull v2 adds 13 self series, so business checks pass names."""
     result = {}
     for family in text_string_to_metric_families(data.decode()):
         for sample in family.samples:
@@ -97,6 +113,49 @@ def test_normalize_v2_instance_type():
     assert normalize_v2_instance_type("future-type") == "unknown"
 
 
+def test_v2_labels_keep_contract_sentinels_and_reject_invalid_utf8():
+    labels = build_v2_labels(call(method=None, tool_name=None, caller_service=None))
+    assert labels["callee_method"] == ""
+    assert labels["callee_tool"] == ""
+    assert labels["caller_namespace"] == NULL
+    assert build_v2_labels(call(method="\ud800")) is None
+
+
+def test_v2_group_add_handles_missing_duration_both_orders():
+    labels = build_v2_labels(call(tool_name="search", instance_type=MCP,
+                                  method="tools/call", delay_ns=5_000_000))
+    empty = V2Group(labels)
+    timed = V2Group(labels)
+    timed.duration_count = 1
+    timed.sum_ns = 5_000_000
+    timed.max_ns = 5_000_000
+    timed.min_ns = 5_000_000
+    empty.add(timed)
+    assert (empty.duration_count, empty.sum_ns, empty.max_ns, empty.min_ns) == (
+        1, 5_000_000, 5_000_000, 5_000_000)
+
+    kept = V2Group(labels)
+    kept.duration_count = 1
+    kept.sum_ns = 7_000_000
+    kept.max_ns = 7_000_000
+    kept.min_ns = 7_000_000
+    kept.add(V2Group(labels))
+    assert (kept.duration_count, kept.sum_ns, kept.max_ns, kept.min_ns) == (
+        1, 7_000_000, 7_000_000, 7_000_000)
+
+
+def test_v2_window_active_count_is_per_instance_type():
+    aggregator = V2WindowAggregator(capacity=2)
+    mcp = call(tool_name="search", instance_type=MCP, method="tools/call")
+    agent = call(method="SendMessage", instance_type=AGENT)
+    assert aggregator.observe(mcp, build_v2_labels(mcp))
+    assert aggregator.observe(agent, build_v2_labels(agent))
+    assert aggregator.active_count() == 2
+    assert aggregator.active_count("mcp") == 1
+    assert aggregator.active_count("agent") == 1
+    assert aggregator.active_counts() == {"mcp": 1, "agent": 1}
+
+
 def test_service_call_result_v2_fields_and_validation():
     result = call(tool_name="search", http_status=503, completed_at=1700000000.5,
                   delay_ns=250_000)
@@ -105,8 +164,6 @@ def test_service_call_result_v2_fields_and_validation():
     assert result.get_http_status() == 503
     assert result.get_completed_at() == 1700000000.5
     assert result.get_delay_ns() == 250_000
-    # delay_ns is authoritative for both metric versions; v1 keeps whole ms.
-    assert result.get_delay_ms() == 0
     defaults = call()
     defaults.validate()
     assert (defaults.tool_name, defaults.http_status, defaults.completed_at,
@@ -115,7 +172,12 @@ def test_service_call_result_v2_fields_and_validation():
     invalid = [
         {"http_status": -1}, {"http_status": 600}, {"http_status": "200"},
         {"completed_at": -1}, {"completed_at": "now"}, {"completed_at": float("nan")},
-        {"delay_ns": -1}, {"delay_ns": True}, {"tool_name": 1},
+        {"completed_at": 10**400}, {"completed_at": MAX_COMPLETED_AT_SECONDS + 1},
+        {"delay_ns": -1}, {"delay_ns": True}, {"delay_ns": 10**400},
+        {"delay_ns": MAX_DELAY_NANOSECONDS + 1},
+        {"delay": -1}, {"delay": True}, {"delay": 10**400},
+        {"delay": MAX_DELAY_MILLISECONDS + 1},
+        {"tool_name": 1},
         {"instance_type": "future-type"},
     ]
     for overrides in invalid:
@@ -176,6 +238,62 @@ def test_v2_config_validation_and_defaults():
         v1.verify()
 
 
+def test_v2_config_accepts_numeric_strings_and_env_overrides():
+    config = build_configuration({"global": {"statReporter": {"plugin": {
+        "prometheus": {
+            "reportVersion": "2",
+            "interval": "15s",
+            "windowCapacity": "128",
+            "pushQueueCapacity": "8",
+            "pushMaxRetries": "3",
+        }}}}}, apply_env=False)
+    config.set_default()
+    config.verify()
+    options = config.get_global().get_stat_reporter().get_prometheus()
+    assert (options.report_version, options.interval) == (2, 15000)
+    assert (options.window_capacity, options.push_queue_capacity) == (128, 8)
+    assert options.push_max_retries == 3
+
+    env = {
+        "POLARIS_STAT_REPORTER_TYPE": "push",
+        "POLARIS_STAT_REPORTER_REPORT_VERSION": "2",
+        "POLARIS_STAT_REPORTER_INTERVAL": "20s",
+        "POLARIS_STAT_REPORTER_WINDOW_CAPACITY": "256",
+        "POLARIS_STAT_REPORTER_PUSH_QUEUE_CAPACITY": "16",
+        "POLARIS_STAT_REPORTER_PUSH_REQUEST_TIMEOUT": "3s",
+        "POLARIS_STAT_REPORTER_PUSH_INITIAL_BACKOFF": "250ms",
+        "POLARIS_STAT_REPORTER_PUSH_MAX_BACKOFF": "5s",
+        "POLARIS_STAT_REPORTER_PUSH_MAX_RETRIES": "4",
+        "POLARIS_STAT_REPORTER_PUSH_SHUTDOWN_BUDGET": "2s",
+    }
+    config = build_configuration({}, apply_env=True, environ=env)
+    config.set_default()
+    config.verify()
+    options = config.get_global().get_stat_reporter().get_prometheus()
+    assert (options.type, options.report_version, options.interval) == ("push", 2, 20000)
+    assert (options.window_capacity, options.push_queue_capacity) == (256, 16)
+    assert options.push_request_timeout == 3000
+    assert options.push_initial_backoff == 250
+    assert options.push_max_backoff == 5000
+    assert options.push_max_retries == 4
+    assert options.push_shutdown_budget == 2000
+
+
+def test_v1_ignored_v2_values_fall_back_to_defaults():
+    config = _build_object(PrometheusConfig, {
+        "report_version": 1,
+        "interval": "not-a-duration",
+        "window_capacity": "not-an-int",
+        "push_queue_capacity": "not-an-int",
+        "push_max_retries": "not-an-int",
+    }, "prometheus")
+    config.verify()
+    assert config.interval == 30000
+    assert config.window_capacity == 1024
+    assert config.push_queue_capacity == 64
+    assert config.push_max_retries == 8
+
+
 def test_v2_pull_metrics_labels_and_decimal_delays():
     stats = reporter(reportVersion=2)
     assert stats.v2_pull is not None and stats.v2_aggregator is not None
@@ -221,7 +339,17 @@ def test_v2_pull_metrics_labels_and_decimal_delays():
     assert set(parsed) == set(V2_METRICS)
     assert sum(len(items) for items in parsed.values()) == 56
     exported_self = samples(rendered)
-    assert set(V2_SELF_METRIC_HELP).issubset(exported_self)
+    expected_self = set(V2_SELF_GAUGE_HELP)
+    for name in V2_SELF_COUNTER_HELP:
+        expected_self.add(name)
+        expected_self.add(name.removesuffix("_total") + "_created")
+    actual_self = {
+        name: items for name, items in exported_self.items()
+        if name.startswith("polaris_stat_reporter_v2_")
+    }
+    assert set(actual_self) == expected_self
+    assert sum(len(items) for items in actual_self.values()) == V2_PULL_SELF_SERIES_COUNT
+    assert b"# TYPE polaris_stat_reporter_v2_dropped_observations_total counter" in rendered
     assert exported_self["polaris_stat_reporter_v2_active_groups"][0].value == 0
 
     # Agent groups: normalized type, empty tool, exact numbers.
@@ -375,7 +503,8 @@ def test_v2_ret_code_rule_normalizes_inconsistent_input():
 
 def test_v2_time_and_duration_helpers_reject_invalid_values():
     assert v2_completed_minute(None, now=60.5) == 60
-    for invalid in (-1, float("nan"), float("inf"), "now", True):
+    for invalid in (-1, float("nan"), float("inf"), "now", True,
+                    10**400, MAX_COMPLETED_AT_SECONDS + 1):
         with pytest.raises(ValueError):
             v2_completed_minute(invalid)
     assert v2_duration_ns(call(delay=None, delay_ns=None)) is None
@@ -384,7 +513,9 @@ def test_v2_time_and_duration_helpers_reject_invalid_values():
     for overrides in ({"delay": -1, "delay_ns": None},
                       {"delay": None, "delay_ns": -1},
                       {"delay": True, "delay_ns": None},
-                      {"delay": None, "delay_ns": True}):
+                      {"delay": None, "delay_ns": True},
+                      {"delay": 10**400, "delay_ns": None},
+                      {"delay": None, "delay_ns": 10**400}):
         with pytest.raises(ValueError):
             v2_duration_ns(call(**overrides))
 
@@ -394,10 +525,13 @@ def test_v2_invalid_results_are_rejected_and_counted():
     stats.report(call(completed_at=-1))
     stats.report(call(delay_ns=-1))
     stats.report(call(instance_type="future-type"))
+    stats.report(call(completed_at=10**400))
+    stats.report(call(delay_ns=10**400))
+    stats.report(call(method="\ud800"))
     assert stats.v2_aggregator.active_count() == 0
-    assert stats.v2_invalid_results == 3
+    assert stats.v2_invalid_results == 6
     rendered = samples(stats.render())
-    assert rendered["polaris_stat_reporter_v2_invalid_results"][0].value == 3
+    assert rendered["polaris_stat_reporter_v2_invalid_results_total"][0].value == 6
 
 
 def test_v2_observe_capacity_drop_is_counted():
@@ -457,7 +591,7 @@ async def test_v2_pull_metrics_uses_one_atomic_snapshot():
 
     response = await stats._metrics(SimpleNamespace(path="/metric"))
 
-    assert response.body == b"body"
+    assert response.body.endswith(b"body")
     assert response.headers["X-Polaris-Metrics-Window-ID"] == "window-1"
 
 
@@ -482,28 +616,94 @@ async def test_v2_pull_endpoint_window_header_and_close():
     assert stats.task is None
 
 
-def test_v1_default_report_keeps_tool_name_as_method_and_ignores_v2():
+@pytest.mark.asyncio
+async def test_v2_pull_close_publishes_active_window():
+    stats = reporter(reportVersion=2)
+    await stats.start(None)
+    try:
+        stats.report(call(tool_name="search", instance_type=MCP, method="tools/call",
+                          http_status=200, delay_ns=1_000_000))
+        await stats.close()
+    finally:
+        if stats.started:
+            await stats.close()
+    parsed = samples(stats.render(), V2_METRICS)
+    assert find(parsed, "upstream_rq_total", callee_tool="search").value == 1
+    assert stats.v2_pull.generation == 1
+
+
+def test_v2_pull_apply_skips_failed_group_and_preserves_previous_snapshot(monkeypatch):
+    stats = reporter(reportVersion=2)
+    stats.report(call(tool_name="keep", instance_type=MCP, method="tools/call",
+                      http_status=200, delay_ns=1_000_000))
+    stats.aggregate_v2()
+    first_generation = stats.v2_pull.generation
+
+    gauge = stats.v2_pull.gauges["upstream_rq_total"]
+    original_labels = gauge.labels
+
+    def fail_keep(*args, **kwargs):
+        if len(args) >= 4 and args[3] == "keep":
+            raise RuntimeError("injected label failure")
+        return original_labels(*args, **kwargs)
+
+    monkeypatch.setattr(gauge, "labels", fail_keep)
+    stats.report(call(tool_name="keep", instance_type=MCP, method="tools/call",
+                      http_status=200, delay_ns=1_000_000))
+    stats.report(call(tool_name="new", instance_type=MCP, method="tools/call",
+                      http_status=200, delay_ns=1_000_000))
+    groups, skipped = stats.aggregate_v2()
+
+    assert groups == 2
+    assert skipped == 1
+    assert stats.v2_pull.generation == first_generation + 1
+    parsed = samples(stats.render(), V2_METRICS)
+    assert find(parsed, "upstream_rq_total", callee_tool="keep").value == 1
+    assert find(parsed, "upstream_rq_total", callee_tool="new").value == 1
+
+    # If every group fails, keep both the snapshot and its window ID unchanged.
+    stats.report(call(tool_name="keep", instance_type=MCP, method="tools/call",
+                      http_status=200, delay_ns=1_000_000))
+    generation_before = stats.v2_pull.generation
+    monkeypatch.setattr(gauge, "labels", lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("injected all-group failure")))
+    _, skipped = stats.aggregate_v2()
+    assert skipped == 1
+    assert stats.v2_pull.generation == generation_before
+    parsed = samples(stats.render(), V2_METRICS)
+    assert find(parsed, "upstream_rq_total", callee_tool="keep").value == 1
+
+
+def test_v1_default_report_ignores_tool_name_and_v2_fields():
     stats = reporter()
     stats.report(call(method="tools/call", tool_name="search", instance_type=MCP,
                       http_status=503, delay_ns=250_000))
     stats.aggregate()
     parsed = samples(stats.render())
     labels = parsed["upstream_rq_total"][0].labels
-    assert labels["callee_method"] == "search"
+    assert labels["callee_method"] == "tools/call"
     assert labels["metric_name"] == "__NULL__"
     assert labels["callee_instance_type"] == "mcp"
     assert "callee_tool" not in labels
     assert "upstream_rq_4xx" not in parsed
 
 
-def test_v1_uses_delay_ns_as_the_authoritative_duration():
+def test_v1_keeps_delay_and_ignores_delay_ns():
     stats = reporter()
     stats.report(call(delay=12, delay_ns=1_500_000))
     stats.aggregate()
     parsed = samples(stats.render())
-    assert find(parsed, "upstream_rq_timeout").value == 1
-    assert find(parsed, "upstream_rq_max_timeout").value == 1
-    assert find(parsed, "upstream_rq_min_timeout").value == 1
+    assert find(parsed, "upstream_rq_timeout").value == 12
+    assert find(parsed, "upstream_rq_max_timeout").value == 12
+    assert find(parsed, "upstream_rq_min_timeout").value == 12
+
+
+def test_v1_path_regex_runs_on_method_not_tool_name():
+    stats = reporter(pathRegexList=[r"tools/.*"])
+    stats.report(call(method="tools/call", tool_name="search", instance_type=MCP))
+    stats.aggregate()
+    labels = samples(stats.render())["upstream_rq_total"][0].labels
+    assert labels["callee_method"] == "tools/.*"
 
 
 def _push_app(handler):
@@ -625,7 +825,11 @@ async def test_v2_push_partitions_by_type_and_minute_and_keeps_microservice_v1()
         assert len(v1_bodies) == 1
         v1_samples = samples(v1_bodies[0])
         assert find(v1_samples, "upstream_rq_total", callee_method="/users/1").value == 1
-        assert "polaris_stat_reporter_v2_push_queue_depth" in v1_samples
+        assert not any(
+            name.startswith("polaris_stat_reporter_v2_") for name in v1_samples
+        )
+        push_self = samples(stats.render_v2_self_metrics())
+        assert sum(len(items) for items in push_self.values()) == V2_PUSH_SELF_SERIES_COUNT
     finally:
         await stats.close()
         await runner.cleanup()
@@ -835,6 +1039,69 @@ async def test_v2_push_close_is_idempotent_before_and_after_start():
     await started.v2_push.close()
     assert started.v2_push._tasks == []
     assert started.v2_push.undelivered_on_close == 0
+
+
+@pytest.mark.asyncio
+async def test_reporter_close_before_start_reports_push_undelivered():
+    stats = reporter(type="push", reportVersion=2,
+                     address=["127.0.0.1:9091"])
+    stats.report(call(tool_name="search", instance_type=MCP,
+                      method="tools/call", http_status=200,
+                      delay_ns=1_000_000, completed_at=60.0))
+    await stats.close()
+    assert stats.v2_push.undelivered_on_close == 1
+    assert len(stats.v2_push.queues["mcp"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_v2_push_close_does_not_misclassify_shutdown_retries():
+    async def unavailable(request):
+        await request.read()
+        return web.Response(status=503)
+
+    runner = web.AppRunner(_push_app(unavailable))
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    stats = reporter(type="push", reportVersion=2,
+                     address=[f"127.0.0.1:{port}"])
+    stats.session = ClientSession()
+    stats.v2_push._started = True
+    stats.v2_push.max_retries = 1
+    stats.v2_push.shutdown_budget = 0.05
+    batch = V2PushBatch("mcp", 60, "unfinished", b"metrics")
+    batch.attempts = 1
+    stats.v2_push.queues["mcp"].append(batch)
+    try:
+        await stats.close()
+    finally:
+        await runner.cleanup()
+
+    assert stats.v2_push.retry_exhausted == 0
+    assert stats.v2_push.retries == 0
+    assert stats.v2_push.undelivered_on_close == 1
+    assert list(stats.v2_push.queues["mcp"]) == [batch]
+
+
+def test_v2_push_seal_encoding_failure_merges_back(monkeypatch):
+    stats = reporter(type="push", reportVersion=2,
+                     address=["127.0.0.1:9091"])
+    stats.report(call(tool_name="search", instance_type=MCP,
+                      method="tools/call", http_status=200,
+                      delay_ns=1_000_000, completed_at=60.0))
+
+    def fail_encode(_groups):
+        raise UnicodeEncodeError("utf-8", "bad", 0, 1, "injected")
+
+    monkeypatch.setattr(
+        "polaris.plugin.stat_reporter.v2.encode_v2_push_body", fail_encode)
+    assert stats.v2_push.seal() == 0
+    assert stats.v2_push.queues["mcp"] == type(stats.v2_push.queues["mcp"])()
+    assert stats.v2_aggregator.active_count() == 1
+    assert stats.v2_push.encode_failed_groups == 1
+    assert stats.v2_push.encode_failed_calls == 1
 
 
 def test_v2_push_queue_full_merges_groups_back():
